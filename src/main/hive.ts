@@ -453,6 +453,7 @@ export class HiveManager {
 
   private routerTimer: NodeJS.Timeout | null = null;
   private interruptHandler: ((agentId: string) => HiveInterruptResult) | null = null;
+  private crossFloorHandler: ((targetFloor: string, msg: HiveMessage) => { ok: boolean; error?: string; targetFloorNumber?: number }) | null = null;
   private unregisteredOutboxesLoggedAt = new Map<string, number>();
   private unarchivedOutboxFiles = new Set<string>();
   private unregisteredThrottleHydrated = false;
@@ -786,7 +787,7 @@ export class HiveManager {
     // can include tokens, paths and prompt fragments, and the hive repo is
     // committed on every change — a secret written there would be permanent.
     // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
-    const want = ['fleet.json', 'usage-availability.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store'];
+    const want = ['fleet.json', 'usage-availability.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.memory-reflect-last-scan', '.DS_Store'];
     let lines: string[] = [];
     if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
     const missing = want.filter((w) => !lines.includes(w));
@@ -2189,6 +2190,24 @@ export class HiveManager {
     // each agent's Claude Code session (and approvable remotely). A message aimed
     // at "human" is handled by the orchestrator, the human's proxy here.
     const resolveTo = (to: string): string => (isOrchestratorAddress(to, orchestratorId) ? orchestratorId : to);
+    const crossFloorMatch = (msg.from === orchestratorId || isOrchestratorAddress(msg.from, orchestratorId))
+      ? msg.to.trim().match(/^(?:orchestrator@)?(?:floor[:-])?(\d+)$/i)
+      : null;
+    if (crossFloorMatch && (msg.to.trim().toLowerCase().startsWith('floor') || msg.to.trim().toLowerCase().startsWith('orchestrator@'))) {
+      const targetFloor = crossFloorMatch[1];
+      let result: { ok: boolean; error?: string; targetFloorNumber?: number };
+      try {
+        result = this.crossFloorHandler?.(targetFloor, msg) ?? { ok: false, error: 'cross-floor routing unavailable' };
+      } catch (error) {
+        result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (result.ok) {
+        this.appendLog({ kind: 'cross-floor-delivered', from: msg.from, to: msg.to, id: msg.id, targetFloor: result.targetFloorNumber });
+      } else {
+        this.bounceToOrchestrator(msg, orchestratorId, `[undeliverable — ${result.error ?? 'cross-floor routing unavailable'}] ${msg.subject}`);
+      }
+      return;
+    }
     const targets = msg.to === 'broadcast'
       // The roster for fan-out is the ACTIVE registry: skip the send-only prep
       // assistant and any archived agent (closed tab). Hookless providers are
@@ -2202,6 +2221,10 @@ export class HiveManager {
     // intent, so a bounced or dropped message can never read as delivered.
     const delivered: string[] = [];
     for (const t of targets) {
+      if (this.suppressNotification?.(t, msg)) {
+        this.appendLog({ kind: 'notification-suppressed', from: msg.from, to: t, id: msg.id });
+        continue;
+      }
       // The send-only prep assistant must never be a delivery target: it doesn't
       // drain an inbox, so direct mail to it would rot unread (observed live: a
       // task brief plus the follow-up reprimand about the unread inbox, both
@@ -2282,12 +2305,16 @@ export class HiveManager {
     this.emitMessage(msg, targets);
     // Main-process observer (e.g. the closing-time controller watching for the
     // team's ACKs and the orchestrator's COMPLETE). Best-effort, never breaks routing.
-    try { this.routedObserver?.(msg, targets); } catch { /* observer error */ }
+    try { this.routedObserver?.(msg, delivered); } catch { /* observer error */ }
   }
 
   /** Observer invoked for EVERY routed message with its resolved targets.
    *  Used by main-process features that react to hive traffic (closing time). */
   private routedObserver: ((msg: HiveMessage, targets: string[]) => void) | null = null;
+  private suppressNotification: ((agentId: string, msg: HiveMessage) => boolean) | null = null;
+  setNotificationFilter(filter: (agentId: string, msg: HiveMessage) => boolean): void {
+    this.suppressNotification = filter;
+  }
   setRoutedObserver(cb: ((msg: HiveMessage, targets: string[]) => void) | null): void {
     this.routedObserver = cb;
   }
@@ -2295,6 +2322,29 @@ export class HiveManager {
   /** Install the main-process action used for orchestrator-only interrupt messages. */
   setInterruptHandler(handler: ((agentId: string) => HiveInterruptResult) | null): void {
     this.interruptHandler = handler;
+  }
+
+  /** Install the main-process action used for orchestrator-to-orchestrator cross-floor messages. */
+  setCrossFloorHandler(handler: ((targetFloor: string, msg: HiveMessage) => { ok: boolean; error?: string; targetFloorNumber?: number }) | null): void {
+    this.crossFloorHandler = handler;
+  }
+
+  /** Deliver a message sent from another floor's orchestrator to this floor's orchestrator. */
+  deliverCrossFloorMessage(fromFloorNumber: number, fromFloorName: string, msg: HiveMessage): boolean {
+    const reg = this.registry();
+    const orchestratorId = reg.orchestratorId ?? 'orchestrator';
+    const crossMsg: HiveMessage = {
+      ...msg,
+      from: `floor:${fromFloorNumber}`,
+      to: orchestratorId,
+      subject: `[From Floor ${fromFloorNumber}${fromFloorName ? ` (${fromFloorName})` : ''}] ${msg.subject}`,
+    };
+    const ok = this.deliver(crossMsg, orchestratorId);
+    if (ok) {
+      this.appendLog({ kind: 'cross-floor-received', from: crossMsg.from, to: orchestratorId, id: crossMsg.id, act: crossMsg.act });
+      this.emitMessage(crossMsg, [orchestratorId]);
+    }
+    return ok;
   }
 
   /** Tell the renderer a message was routed, with its resolved recipients, so

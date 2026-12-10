@@ -125,11 +125,12 @@ test('Claude alone receives a remote-control slash command with distinguishable 
   const fixedDate = new Date(2026, 9, 31, 11, 20); // 10-31 11:20
   assert.equal(formatLaunchTimestamp(fixedDate), '10-31-1120');
   const sessionName = buildRemoteControlSessionName('Picard', fixedDate);
-  assert.equal(sessionName, 'Picard-10-31-1120');
-  assert.equal(buildRemoteControlSessionName('the orchestrator', fixedDate), 'the-orchestrator-10-31-1120');
+  assert.equal(sessionName, 'Picard_10-31-1120');
+  assert.equal(buildRemoteControlSessionName('the orchestrator', fixedDate), 'the-orchestrator_10-31-1120');
+  assert.equal(buildRemoteControlSessionName('Picard', fixedDate, 'Floor 2'), 'Floor-2_Picard_10-31-1120');
   // Both the slash-command path and CLI flag share the captured session name
-  assert.equal(remoteControlCommandForProvider('claude', sessionName), '/remote-control Picard-10-31-1120');
-  assert.equal(remoteControlCommandForProvider('claude', buildRemoteControlSessionName('the orchestrator', fixedDate)), '/remote-control the-orchestrator-10-31-1120');
+  assert.equal(remoteControlCommandForProvider('claude', sessionName), '/remote-control Picard_10-31-1120');
+  assert.equal(remoteControlCommandForProvider('claude', buildRemoteControlSessionName('the orchestrator', fixedDate)), '/remote-control the-orchestrator_10-31-1120');
   assert.equal(remoteControlCommandForProvider('claude', ''), '/remote-control');
   assert.equal(remoteControlCommandForProvider('codex', sessionName), null);
   assert.equal(remoteControlCommandForProvider('grok', 'Grok'), null);
@@ -139,7 +140,7 @@ test('Claude alone receives a remote-control slash command with distinguishable 
 test('a captured launch session name is stable across minute boundaries and retries', () => {
   const launchTime = new Date(2026, 9, 31, 11, 59, 58); // 11:59:58
   const capturedName = buildRemoteControlSessionName('Picard', launchTime);
-  assert.equal(capturedName, 'Picard-10-31-1159');
+  assert.equal(capturedName, 'Picard_10-31-1159');
 
   // Simulated CLI spawn args:
   const cliArgs = ['--other-flag'];
@@ -149,11 +150,11 @@ test('a captured launch session name is stable across minute boundaries and retr
   const retryTime = new Date(2026, 9, 31, 12, 0, 5); // 12:00:05
   // Generating a new session name at retryTime would diverge:
   const divergentName = buildRemoteControlSessionName('Picard', retryTime);
-  assert.equal(divergentName, 'Picard-10-31-1200');
+  assert.equal(divergentName, 'Picard_10-31-1200');
 
   // But sharing capturedName ensures the slash command matches the CLI flag identically:
   const slashCommand = remoteControlCommandForProvider('claude', capturedName);
-  assert.equal(slashCommand, '/remote-control Picard-10-31-1159');
+  assert.equal(slashCommand, '/remote-control Picard_10-31-1159');
   assert.equal(cliArgs[2], capturedName);
   assert.equal(slashCommand, `/remote-control ${cliArgs[2]}`);
 

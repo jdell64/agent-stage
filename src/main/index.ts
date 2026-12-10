@@ -70,11 +70,11 @@ import { RosterStore } from './roster';
 import { buildWorkerLaunch } from './workerLaunch';
 import { applyResumeToArgs, resolveSpawnCommandAndFlags, tokenizeCommand } from '../shared/commandLine';
 import { ControlRegistry } from './control';
-import { WorkerWakeWatchdog, WORKER_WAKE_REPORT_MS, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
+import { WorkerWakeWatchdog, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
 import { QuotaWakeScheduler, QUOTA_WAKE_IDLE_MS, markQuotaNoticeSeen, resetAtForEngine, usageEngineForProvider, type PersistedQuotaWake } from './quotaWake';
 import { inboxNudgeText } from '../shared/hiveNudge';
 import { resolveOrchestratorName, setThemeOrchestratorName, getThemeOrchestratorName } from '../shared/orchestratorIdentity';
-import { buildRemoteControlSessionName } from '../shared/providerAutomation';
+import { buildRemoteControlSessionName, terminalReadyToReceive } from '../shared/providerAutomation';
 import { fetchHireManifest, readHireManifestFiles } from './hire';
 import { parseHireDeepLink, type HireManifest } from '../shared/hire';
 import { ClosingTimeController } from './closingTime';
@@ -369,19 +369,41 @@ function standingGoalFromRoster(agentId: string): string | null {
 // background window can't leave a worker parked on an unread inbox forever).
 // HookServer feeds it the hook stream so a permission/HITL prompt blocks nudges.
 const workerWake = new WorkerWakeWatchdog();
+const secondaryWatchdogs = new WeakMap<Electron.WebContents, WorkerWakeWatchdog>();
+function secondaryWatchdog(owner: Electron.WebContents): WorkerWakeWatchdog {
+  let watchdog = secondaryWatchdogs.get(owner);
+  if (!watchdog) {
+    watchdog = new WorkerWakeWatchdog();
+    secondaryWatchdogs.set(owner, watchdog);
+  }
+  return watchdog;
+}
 const quotaWake = new QuotaWakeScheduler();
 const quotaOutputTail = new Map<string, string>();
-ptyManager.setOutputHandler((ptyId, data) => {
-  const agentId = ptyToAgent.get(ptyId);
+const quotaResetTimers = new WeakMap<ControlRegistry, Map<string, NodeJS.Timeout>>();
+hive.setNotificationFilter((id, msg) => muteQuotaNotification(control, id, msg));
+
+function muteQuotaNotification(registry: ControlRegistry, id: string, msg: HiveMessage): boolean {
+  return registry.quotaExhausted.has(id)
+    && (['scheduler', 'heartbeat', 'system', 'floor-control'].includes(msg.from)
+      || msg.act === 'inform' || /\bstand[ -]?up\b/i.test(msg.subject + ' ' + msg.body));
+}
+
+ptyManager.setOutputHandler((ptyId, data, owner) => {
+  const rt = owner ? floorForWebContents(owner) : floorForPtyId(ptyId);
+  const activeHive = rt?.hive ?? hive;
+  const activeControl = rt?.control ?? control;
+  const agentId = (rt?.ptyToAgent ?? ptyToAgent).get(ptyId);
   if (!agentId) return;
-  if (!markQuotaNoticeSeen(quotaOutputTail, agentId, data) || quotaWake.get(agentId)) return;
-  const meta = hive.registry().agents[agentId];
+  if (!markQuotaNoticeSeen(quotaOutputTail, (rt?.wcId ?? 0) + ':' + agentId, data) || activeControl.quotaExhausted.has(agentId)) return;
+  const meta = activeHive.registry().agents[agentId];
   if (!meta) return;
+  activeControl.quotaExhausted.add(agentId);
   // An operator pause has no quota reset contract; never claim ownership of it.
-  if (control.isAutoDeliveryPaused(agentId)) return;
+  if (activeControl.isAutoDeliveryPaused(agentId)) return;
   let availability: unknown;
   try {
-    const root = hive.root();
+    const root = activeHive.root();
     if (!root) return;
     availability = JSON.parse(readFileSync(join(root, 'usage-availability.json'), 'utf8'));
   } catch { return; }
@@ -393,8 +415,15 @@ ptyManager.setOutputHandler((ptyId, data) => {
   }
   const provider = inferAgentProvider(meta.command ?? '', meta.provider);
   const resetAt = resetAtForEngine(availability, usageEngineForProvider(provider));
-  if (!resetAt) {
-    console.warn(`[quota-wake] ${agentId}: quota notice detected but no future reset is available for ${provider}`);
+  if (!resetAt) return;
+  if (rt && !rt.isPrimary) {
+    let timers = quotaResetTimers.get(activeControl);
+    if (!timers) quotaResetTimers.set(activeControl, timers = new Map());
+    timers.set(agentId, setTimeout(() => {
+      timers.delete(agentId);
+      quotaOutputTail.delete(rt.wcId + ':' + agentId);
+      activeControl.quotaExhausted.delete(agentId);
+    }, Math.min(2_147_483_647, resetAt - Date.now())));
     return;
   }
   const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
@@ -444,7 +473,7 @@ function reflectSettings(): ReflectSettings {
   const c = readConfig();
   return {
     enabled: c.reflectEnabled !== false,
-    intervalMs: c.reflectIntervalMs ?? 1_800_000,
+    intervalMs: c.reflectIntervalMs ?? 604_800_000,
     byteTriggerPct: c.reflectByteTriggerPct ?? 50,
     sectionTrigger: c.reflectSectionTrigger ?? 50,
     recentKeep: c.reflectRecentKeep ?? 12,
@@ -590,7 +619,8 @@ function createSecondaryFloorRuntime(
     () => readConfig(),
     floorControl,
     floorBreaker,
-    standingGoal
+    standingGoal,
+    (id, event, message) => secondaryWatchdog(wc).noteHook(id, event, message)
   );
   floorHookServer.setHeavyLock(heavyLock);
 
@@ -636,13 +666,29 @@ function createSecondaryFloorRuntime(
   return rt;
 }
 
+function installCrossFloorHandler(hiveInstance: HiveManager, sourceFloorNumber: () => number, sourceFloorName: () => string | undefined): void {
+  hiveInstance.setCrossFloorHandler((targetFloor, msg) => {
+    const targetNum = Number(targetFloor);
+    const targetRt = [...floorsByWcId.values()].find(
+      (rt) => !rt.win.isDestroyed() && !rt.webContents.isDestroyed() && rt.floorNumber === targetNum
+    );
+    if (!targetRt) return { ok: false, error: `Floor ${targetFloor} is not open` };
+    if (targetRt.hive === hiveInstance) return { ok: false, error: `Already on Floor ${targetFloor}` };
+    const delivered = targetRt.hive.deliverCrossFloorMessage(sourceFloorNumber(), sourceFloorName() ?? '', msg);
+    if (!delivered) return { ok: false, error: `Could not deliver to Floor ${targetFloor} orchestrator` };
+    return { ok: true, targetFloorNumber: targetRt.floorNumber };
+  });
+}
+
 function bootstrapSecondaryFloorServices(rt: FloorRuntime): void {
   if (rt.isPrimary || !rt.hive.enabled()) return;
   try {
+    rt.hive.setNotificationFilter((id, msg) => muteQuotaNotification(rt.control, id, msg));
     rt.hive.ensureHive();
     rt.hive.refreshGeneratedDocs();
     rt.hive.setRuntimeInfo({ version: app.getVersion(), packaged: app.isPackaged, appPath: app.getAppPath() });
     rt.hive.setOrchestratorMaySpawn(readConfig().orchestratorMaySpawn === true);
+    installCrossFloorHandler(rt.hive, () => rt.floorNumber, () => summarizeFloor(rt).displayName);
     rt.hive.appendLog({
       kind: 'app-start',
       version: app.getVersion(),
@@ -720,6 +766,27 @@ function floorForAgentId(agentId: string): FloorRuntime | null {
 /** The folder a floor lives in, as the floor itself sees it (primary: the configured hive root). */
 function floorHome(rt: FloorRuntime): string | null {
   return rt.isPrimary ? (process.env.MD_HIVE_ROOT || readConfig().harnessHome || rt.home) : rt.home;
+}
+
+const floorSleep = new WeakMap<FloorRuntime, { token: string; pending: Set<string>; asleep: boolean }>();
+
+function floorSleepState(rt: FloorRuntime): 'settling' | 'sleeping' | undefined {
+  const sleep = floorSleep.get(rt);
+  return sleep ? sleep.asleep ? 'sleeping' : 'settling' : undefined;
+}
+
+function floorRemoteControlAtStartup(home: string | null | undefined): boolean {
+  const key = normalizeHivePath(home);
+  if (!key) return false;
+  const saved = persist.getKv<Record<string, boolean>>('floors.remoteControlAtStartup');
+  return saved?.[key] === true;
+}
+
+function saveFloorRemoteControlAtStartup(home: string, enabled: boolean): void {
+  const key = normalizeHivePath(home);
+  if (!key) return;
+  const saved = persist.getKv<Record<string, boolean>>('floors.remoteControlAtStartup') ?? {};
+  persist.setKv('floors.remoteControlAtStartup', { ...saved, [key]: enabled });
 }
 
 function floorAliasFor(home: string | null | undefined): string | null {
@@ -828,6 +895,7 @@ function summarizeFloor(rt: FloorRuntime): FloorSummary {
   }
   return {
     floorNumber: rt.floorNumber,
+    sleepState: floorSleepState(rt),
     webContentsId: rt.wcId,
     home,
     folderName: extractFolderName(home),
@@ -838,7 +906,7 @@ function summarizeFloor(rt: FloorRuntime): FloorSummary {
     shortTag: floorAliasFor(home)?.slice(0, 8).trim().toUpperCase() ?? deriveFloorShortTag(home, rt.floorNumber),
     displayPath: shortenHomePath(home, homedir()),
     agentCount: agents.length,
-    workingCount: countWorkingAgents(agents),
+    workingCount: floorSleepState(rt) === 'sleeping' ? 0 : countWorkingAgents(agents),
     agents: agents.slice(0, 12)
   };
 }
@@ -860,6 +928,7 @@ function persistOpenFloors(): void {
   try {
     persist.setKv('floors.open', listFloorSummaries()
       .filter((floor): floor is FloorSummary & { home: string } => floor.floorNumber !== 1 && !!floor.home)
+      .sort((a, b) => a.floorNumber - b.floorNumber)
       .map((floor) => floor.home));
   } catch { /* best-effort; the live floors remain available */ }
 }
@@ -996,6 +1065,9 @@ function teardownPty(id: string, opts?: { preserveWorktree?: boolean }, owner?: 
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = activePtyToAgent.get(id);
   if (agentId) {
+    lastRendererPtyWriteAt.delete((owner?.id ?? fl?.wcId ?? 0) + ':' + id);
+    quotaOutputTail.delete((fl?.wcId ?? 0) + ':' + agentId);
+    if (fl && !fl.isPrimary) secondaryWatchdog(fl.webContents).forget(agentId, id);
     activePtyToAgent.delete(id);
     // Check if any floor still has a live PTY for this agent id across the entire app
     const isAgentStillLiveOnAnyFloor = (): boolean => {
@@ -1369,6 +1441,8 @@ function syncMissions(): void {
     if (m.kind === 'heartbeat') { armHeartbeat(m); continue; }
     const fire = (forced = false): void => {
       try {
+        const floor = floorForWebContents(primaryWebContents());
+        if (floor && floorSleepState(floor)) return;
         let gate: StandupDecision | null = null;
         // A 'compact' maintenance mission (maint-1) is compaction-ONLY: it carries
         // no dispatch body/target, so skip the hive.send and just fire auto-compact.
@@ -1377,6 +1451,7 @@ function syncMissions(): void {
         // their prior behaviour, including the historical empty-body send (Pam N1).
         if (m.kind !== 'compact' && hive.enabled()) {
           const doSend = (body: string): void => {
+            if (floor && floorSleepState(floor)) return;
             try { hive.send({ to: m.to, act: 'request', subject: m.label, body }, 'scheduler'); }
             catch (e) { console.error('[scheduler] send', m.id, e); }
           };
@@ -1526,12 +1601,15 @@ function clearContextTimers(): void {
  *  and the context trigger's own timer — so there is exactly one path from main
  *  to the renderer for each action. */
 function emitContextTrigger(action: 'compact' | 'clear', rule: ContextRule): void {
-  try { liveWebContents()?.send('trigger:context', { action, rule }); } catch { /* window gone */ }
+  const owner = primaryWebContents();
+  const floor = floorForWebContents(owner);
+  if (floor && floorSleepState(floor)) return;
+  try { owner?.send('trigger:context', { action, rule }); } catch { /* window gone */ }
   // TRANSITIONAL ALIAS: the renderer still carries the pre-Triggers
   // `mission:autoCompact` listener as a fallback. Both fire for compact until
   // every consumer has moved to `trigger:context`; then this line goes.
   if (action === 'compact') {
-    try { liveWebContents()?.send('mission:autoCompact'); } catch { /* window gone */ }
+    try { owner?.send('mission:autoCompact'); } catch { /* window gone */ }
   }
 }
 
@@ -1856,6 +1934,8 @@ function orchestratorActionableInboxCount(): number {
  *  working orchestrator instead of interrupting him. */
 function reengageOrchestrator(digest: string): void {
   if (!hive.enabled()) return;
+  const floor = floorForWebContents(primaryWebContents());
+  if (floor && floorSleepState(floor)) return;
   hive.send({ to: 'orchestrator', act: 'request', subject: 'Heartbeat', body: digest }, 'heartbeat');
 }
 
@@ -3539,10 +3619,12 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
  *  (null → the primary window). Behavior-identical to the prior inline handler. */
 async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; remoteControlSessionName?: string }> {
   const fl = floorForWebContents(owner);
+  if (fl && floorSleepState(fl)) return { ok: false, error: 'Wake the floor before starting agents' };
   const activeHive = fl?.hive ?? hive;
   const activeMemory = fl?.memory ?? memory;
   const activePtyToAgent = fl?.ptyToAgent ?? ptyToAgent;
-  const activeHome = fl ? (fl.isPrimary ? (readConfig().harnessHome ?? fl.home) : fl.home) : readConfig().harnessHome;
+  const activeHome = fl ? floorHome(fl) : (process.env.MD_HIVE_ROOT || readConfig().harnessHome);
+  const remoteControlEnabled = !!opts.hive && floorRemoteControlAtStartup(activeHome);
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
   // the orchestrator-triggered ephemeral-worker watcher), so it is where a user-typed
@@ -3807,7 +3889,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     // on, where RC auto-enables for every session. Slugify the friendly name into a
     // single safe token with local launch timestamp so sessions are distinguishable;
     // Claude still appends its own random suffix for uniqueness.
-    if (!args.includes('--remote-control-session-name-prefix')) {
+    if (remoteControlEnabled && !args.includes('--remote-control-session-name-prefix')) {
       const explicitLabel = typeof opts.remoteControlSessionName === 'string' ? opts.remoteControlSessionName.trim() : '';
       const baseLabel = opts.hive.name || opts.hive.id || '';
       const floorTag = fl ? (floorAliasFor(activeHome) || `Floor-${fl.floorNumber}`) : undefined;
@@ -3816,7 +3898,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
         args.push('--remote-control-session-name-prefix', label);
         resolvedRcSessionName = label;
       }
-    } else {
+    } else if (args.includes('--remote-control-session-name-prefix')) {
       const idx = args.indexOf('--remote-control-session-name-prefix');
       resolvedRcSessionName = args[idx + 1];
     }
@@ -3932,7 +4014,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     if (!fl || fl.isPrimary) ptyToAgent.set(opts.id, opts.hive.id);
     // Worker inbox-wake watchdog (#151): boot grace starts at spawn so the
     // initial orientation prompt is never mistaken for an idle agent.
-    workerWake.noteSpawn(opts.id);
+    (fl && !fl.isPrimary ? secondaryWatchdog(fl.webContents) : workerWake).noteSpawn(opts.id);
   }
   // Pre-accept Claude Code's bypass-mode warning + folder-trust dialog so the
   // agent (spawned with --permission-mode bypassPermissions) doesn't stall on an
@@ -4003,7 +4085,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // Start/enable the daemon under this agent's isolated CODEX_HOME and connect
   // the TUI to it so the thread is visible in ChatGPT mobile. Best-effort: an
   // unavailable/older Codex install still gets a normal local terminal.
-  if (provider === 'codex' && opts.hive?.id) {
+  if (provider === 'codex' && opts.hive?.id && remoteControlEnabled) {
     await enableCodexRemoteForSpawn(opts, opts.hive.id);
   }
   const res = ptyManager.spawn(opts, owner);
@@ -4020,8 +4102,52 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
 ipcMain.handle('pty:write', (evt, id: string, data: string) => {
   if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
   const owner = evt.sender;
-  lastRendererPtyWriteAt.set(id, Date.now());
+  const floor = floorForWebContents(owner);
+  if (floor && floorSleepState(floor) === 'sleeping') return { ok: false, error: 'Floor is sleeping' };
+  lastRendererPtyWriteAt.set(evt.sender.id + ':' + id, Date.now());
   return ptyManager.write(id, data, owner);
+});
+
+const terminalSubmissions = new Map<string, Promise<unknown>>();
+async function submitTerminal(owner: Electron.WebContents, id: string, value: string, provider: AgentProvider, settleMs = 250, validate = () => true) {
+  const key = owner.id + ':' + id;
+  const prior = terminalSubmissions.get(key) ?? Promise.resolve();
+  const getPty = () => ptyManager.list(owner).find((pty) => pty.id === id);
+  const pid = getPty()?.pid;
+  const submit = prior.catch(() => {}).then(async () => {
+    const start = Date.now();
+    const allowed = () => {
+      const floor = floorForWebContents(owner);
+      return !owner.isDestroyed() && !!pid && getPty()?.pid === pid && (!floor || floorSleepState(floor) !== 'sleeping');
+    };
+    const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    while (allowed() && !terminalReadyToReceive(getPty()?.hasOutput, Date.now() - start, provider)) {
+      if (Date.now() - start >= 30_000) return { ok: false, error: 'Terminal did not become ready' };
+      await wait(100);
+    }
+    if (!allowed() || !validate()) return { ok: false, error: 'Terminal no longer available for submission' };
+    const payload = value.includes('\n') ? '\x1b[200~' + value + '\x1b[201~' : value;
+    const wrote = ptyManager.write(id, payload, owner);
+    if (!wrote.ok) return wrote;
+    await wait(provider === 'codex' ? 450 : 140);
+    if (!allowed()) return { ok: false, error: 'Terminal changed before submission' };
+    const result = ptyManager.write(id, '\r', owner);
+    if (result.ok && provider === 'codex') {
+      await wait(200);
+      if (allowed()) ptyManager.write(id, '\r', owner);
+    }
+    if (result.ok) await wait(settleMs);
+    return result;
+  });
+  terminalSubmissions.set(key, submit);
+  try { return await submit; }
+  finally { if (terminalSubmissions.get(key) === submit) terminalSubmissions.delete(key); }
+}
+
+ipcMain.handle('pty:submit', (evt, id: string, value: string, provider: AgentProvider, settle: number) => {
+  if (typeof id !== 'string' || typeof value !== 'string') return { ok: false, error: 'Invalid terminal submission' };
+  lastRendererPtyWriteAt.set(evt.sender.id + ':' + id, Date.now());
+  return submitTerminal(evt.sender, id, value, provider, settle === 1500 ? 1500 : 250);
 });
 ipcMain.handle('pty:resize', (evt, id: string, cols: number, rows: number) => {
   if (typeof id !== 'string' || typeof cols !== 'number' || typeof rows !== 'number') return { ok: false, error: 'invalid args' };
@@ -5063,6 +5189,79 @@ ipcMain.handle('window:newFloor', (_evt, initialHome?: unknown) => {
 // ─── IPC: multiple floors (Building Tower & Discord-style Floor Rail) ───────
 ipcMain.handle('floors:list', (evt) => getFloorsSnapshotFor(evt.sender));
 
+ipcMain.handle('floors:setSleeping', (_evt, floorNumber: number, sleep: boolean) => {
+  const rt = [...floorsByWcId.values()].find((floor) => floor.floorNumber === floorNumber && !floor.webContents.isDestroyed());
+  if (!rt || !rt.hive.enabled()) return { ok: false, error: 'Floor is unavailable' };
+  if (!sleep) {
+    const prior = floorSleep.get(rt);
+    floorSleep.delete(rt);
+    if (prior) {
+      rt.reflector.start();
+      rt.memory.start();
+      for (const id of new Set(rt.ptyToAgent.values())) {
+        try {
+          rt.hive.send({ to: id, act: 'inform', subject: 'Floor awake', body: 'Resume normal operation and check your inbox for pending work.' }, 'floor-control');
+        } catch (error) { console.warn('[floor-wake]', error); }
+      }
+    }
+  } else if (!floorSleep.has(rt)) {
+    const token = 'FLOOR-SLEEP-ACK-' + randomBytes(8).toString('hex');
+    const live = new Set(ptyManager.list(rt.webContents).map((pty) => pty.id));
+    const pending = new Set([...rt.ptyToAgent]
+      .filter(([pty, id]) => live.has(pty) && !rt.control.quotaExhausted.has(id))
+      .map(([, id]) => id));
+    const orchestrator = rt.hive.registry().orchestratorId ?? 'orchestrator';
+    floorSleep.set(rt, { token, pending, asleep: false });
+    rt.reflector.stop();
+    rt.memory.stop();
+    for (const id of pending) {
+      try { rt.hive.send({
+        to: id, act: 'request', subject: 'Floor sleep requested',
+        body: 'Finish your current work, save your progress and next steps in memory.md, and do not start or assign additional work. '
+          + 'When finished, send a hive message to ' + (id === orchestrator ? 'human' : orchestrator)
+          + ' with subject exactly ' + token + '. Then stop your turn and wait for the floor to wake.'
+      }, 'floor-control'); } catch (error) {
+        console.warn('[floor-sleep]', error);
+      }
+    }
+  }
+  settleSleepingFloors();
+  broadcastFloorsChanged();
+  return { ok: true };
+});
+
+function observeFloorSleep(rt: FloorRuntime | null, msg: HiveMessage, targets: string[]): void {
+  if (!rt) return;
+  const sleep = floorSleep.get(rt);
+  if (!sleep || sleep.asleep || msg.subject.trim() !== sleep.token) return;
+  const orchestrator = rt.hive.registry().orchestratorId ?? 'orchestrator';
+  // The router still observes acknowledgments addressed to the orchestrator
+  // when quota filtering or the human alias keeps them out of its inbox.
+  if (!targets.includes(orchestrator) && msg.to !== orchestrator && msg.to !== 'orchestrator'
+    && !(msg.from === orchestrator && msg.to === 'human')) return;
+  sleep.pending.delete(msg.from);
+}
+
+function settleSleepingFloors(): void {
+  for (const rt of floorsByWcId.values()) {
+    const sleep = floorSleep.get(rt);
+    if (!sleep || sleep.asleep) continue;
+    const ptys = ptyManager.list(rt.webContents);
+    const live = new Set(ptys.map((pty) => pty.id));
+    const liveAgents = new Set([...rt.ptyToAgent].filter(([pty]) => live.has(pty)).map(([, id]) => id));
+    for (const id of sleep.pending) {
+      if (!liveAgents.has(id) || rt.control.quotaExhausted.has(id)) sleep.pending.delete(id);
+    }
+    if (sleep.pending.size) continue;
+    const quiet = ptys.every((pty) => Date.now() - pty.lastOutputAt >= 12_000
+      && !terminalSubmissions.has(rt.wcId + ':' + pty.id));
+    if (!quiet || rt.reportedAgents.some((agent) => liveAgents.has(agent.id)
+      && ['working', 'thinking', 'typing', 'compacting'].includes(agent.status))) continue;
+    sleep.asleep = true;
+    broadcastFloorsChanged();
+  }
+}
+
 ipcMain.handle('floors:reorder', (_evt, rawFloorNumbers: unknown) => {
   const floors = listFloorSummaries();
   if (!Array.isArray(rawFloorNumbers) || rawFloorNumbers.length !== floors.length) {
@@ -5152,9 +5351,18 @@ ipcMain.handle('floors:open', (_evt, arg?: unknown) => {
       }
     }
   }
+  // Save before loading the new renderer: agent startup reads this immediately.
+  if (readConfig().multiWindow && home && typeof opts.remoteControlAtStartup === 'boolean') {
+    saveFloorRemoteControlAtStartup(resolve(expandTilde(home)), opts.remoteControlAtStartup);
+  }
   const rt = openFloor(home, { name, squad, theme });
   if (!rt) return { ok: false, error: 'Floor views are disabled.' };
   return { ok: true, floorNumber: rt.floorNumber, focusedExisting: false };
+});
+
+ipcMain.handle('floors:remoteControlAtStartup', (evt) => {
+  const fl = floorForWebContents(evt.sender);
+  return floorRemoteControlAtStartup(fl ? floorHome(fl) : readConfig().harnessHome);
 });
 
 // Rename a floor (any floor, from any window). Blank clears the alias back to the folder name.
@@ -5273,10 +5481,16 @@ const closingTime = new ClosingTimeController(
   // at their next hook boundary instead of waiting for a Stop.
   control
 );
-hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
+hive.setRoutedObserver((msg, targets) => {
+  closingTime.onRouted(msg, targets);
+  observeFloorSleep(floorForWebContents(primaryWebContents()), msg, targets);
+});
 // Hook routed observers for all secondary floors so their ACKs/COMPLETE are also observed
 function hookFloorClosingTime(rt: FloorRuntime): void {
-  rt.hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
+  rt.hive.setRoutedObserver((msg, targets) => {
+    closingTime.onRouted(msg, targets);
+    observeFloorSleep(rt, msg, targets);
+  });
 }
 ipcMain.handle('app:startClosingTime', () => {
   for (const rt of floorsByWcId.values()) {
@@ -5443,9 +5657,15 @@ ipcMain.handle('control:autoDelivery', (evt, agentId: unknown, paused: unknown) 
   const on = paused === true;
   const activeControl = floorForWebContents(evt.sender)?.control ?? control;
   activeControl.pauseAutoDelivery(agentId, on);
+  if (!on) {
+    activeControl.quotaExhausted.delete(agentId);
+    const floor = floorForWebContents(evt.sender);
+    quotaOutputTail.delete((floor?.wcId ?? 0) + ':' + agentId);
+    if (!floor || floor.isPrimary) quotaWake.clear(agentId);
+  }
   const current = new Set(readConfig().autoDeliveryPausedAgents ?? []);
   if (on) current.add(agentId); else current.delete(agentId);
-  writeConfig({ autoDeliveryPausedAgents: Array.from(current).sort() });
+  writeConfig({ autoDeliveryPausedAgents: Array.from(current).sort(), quotaWakeStates: quotaWake.snapshot() });
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:resume', (evt, agentId: unknown) => {
@@ -5515,26 +5735,66 @@ ipcMain.handle('control:interrupt', (evt, agentId: unknown) => {
 ipcMain.handle('control:snapshot', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
   const activeControl = floorForWebContents(evt.sender)?.control ?? control;
-  return activeControl.snapshot(agentId);
+  const snapshot = activeControl.snapshot(agentId);
+  return { ...snapshot, autoDeliveryPaused: snapshot.autoDeliveryPaused || activeControl.quotaExhausted.has(agentId) };
 });
 
 // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
-ipcMain.handle('missions:list', () => readConfig().missions ?? []);
-ipcMain.handle('missions:save', (_evt, missions) => {
+function floorTriggerScope(sender?: Electron.WebContents): { isPrimary: boolean; key: string } {
+  const fl = sender ? floorForWebContents(sender) : null;
+  if (!fl || fl.isPrimary) return { isPrimary: true, key: '' };
+  const key = floorOrderKey({ floorNumber: fl.floorNumber, home: fl.home });
+  return { isPrimary: false, key: `triggers.floor.${key}` };
+}
+
+function readFloorMissions(sender?: Electron.WebContents): ScheduledMission[] {
+  const scope = floorTriggerScope(sender);
+  if (scope.isPrimary) return readConfig().missions ?? [];
+  const saved = persist.getKv<unknown>(`${scope.key}.missions`);
+  return Array.isArray(saved) ? (saved as ScheduledMission[]) : [];
+}
+
+function writeFloorMissions(missions: ScheduledMission[], sender?: Electron.WebContents): void {
+  const scope = floorTriggerScope(sender);
+  if (scope.isPrimary) {
+    writeConfig({ missions });
+  } else {
+    persist.setKv(`${scope.key}.missions`, missions);
+  }
+}
+
+function readFloorContextTrigger(sender?: Electron.WebContents): ContextTriggerConfig {
+  const scope = floorTriggerScope(sender);
+  if (scope.isPrimary) return readConfig().contextTrigger ?? DEFAULT_CONTEXT_TRIGGER;
+  const saved = persist.getKv<ContextTriggerConfig>(`${scope.key}.context`);
+  return saved ?? DEFAULT_CONTEXT_TRIGGER;
+}
+
+function writeFloorContextTrigger(cfg: ContextTriggerConfig, sender?: Electron.WebContents): void {
+  const scope = floorTriggerScope(sender);
+  if (scope.isPrimary) {
+    writeConfig({ contextTrigger: cfg });
+  } else {
+    persist.setKv(`${scope.key}.context`, cfg);
+  }
+}
+
+ipcMain.handle('missions:list', (evt) => readFloorMissions(evt.sender));
+ipcMain.handle('missions:save', (evt, missions) => {
   // lastFiredAt is scheduler-owned. The renderer loads missions once and later
   // sends back a STALE array, so a wholesale write would clobber every
   // lastFiredAt the scheduler has stamped since. Merge by id and keep the newer
   // lastFiredAt (almost always the persisted one) so the UI can never erase it.
   const incoming = (Array.isArray(missions) ? missions : []) as ScheduledMission[];
   const persistedById = new Map(
-    (readConfig().missions ?? []).map((m) => [m.id, m] as const)
+    readFloorMissions(evt.sender).map((m) => [m.id, m] as const)
   );
   const merged = incoming.map((m) => {
     const prevLastFired = persistedById.get(m.id)?.lastFiredAt ?? 0;
     const lastFiredAt = Math.max(m.lastFiredAt ?? 0, prevLastFired) || undefined;
     return { ...m, lastFiredAt };
   });
-  writeConfig({ missions: merged });
+  writeFloorMissions(merged, evt.sender);
   syncMissions();
   return { ok: true };
 });
@@ -5680,15 +5940,15 @@ ipcMain.handle('slack:setConfig', (_evt, patch: unknown) => {
 });
 
 // ─── IPC: Triggers — context (auto-compact / auto-clear) ────────────────────
-ipcMain.handle('triggers:getContext', () => readConfig().contextTrigger ?? DEFAULT_CONTEXT_TRIGGER);
-ipcMain.handle('triggers:setContext', (_evt, arg: unknown) => {
-  const current = readConfig().contextTrigger ?? DEFAULT_CONTEXT_TRIGGER;
+ipcMain.handle('triggers:getContext', (evt) => readFloorContextTrigger(evt.sender));
+ipcMain.handle('triggers:setContext', (evt, arg: unknown) => {
+  const current = readFloorContextTrigger(evt.sender);
   const p = (arg ?? {}) as Partial<ContextTriggerConfig>;
   const next: ContextTriggerConfig = {
     compact: sanitizeContextRule(p.compact, current.compact),
     clear: sanitizeContextRule(p.clear, current.clear)
   };
-  writeConfig({ contextTrigger: next });
+  writeFloorContextTrigger(next, evt.sender);
   // The timers ARE the setting — a cadence saved but not re-armed would keep
   // firing on the old rhythm until the next boot.
   syncContextTriggers();
@@ -6645,11 +6905,18 @@ function bootstrapHiveServices(): void {
   hiveInstanceLock = acquired.lock;
   hive.ensureHive();
   quotaWake.restore((readConfig().quotaWakeStates ?? []) as PersistedQuotaWake[]);
+  for (const id of quotaWake.agentIds()) {
+    if ((quotaWake.get(id)?.resetAt ?? 0) > Date.now()) control.quotaExhausted.add(id);
+  }
   hive.refreshGeneratedDocs();
   // Tell the hive what it is running inside, BEFORE anything spawns: the prompt
   // builder reads this, so an agent spawned earlier would never learn it.
   hive.setRuntimeInfo({ version: app.getVersion(), packaged: app.isPackaged, appPath: app.getAppPath() });
   hive.setOrchestratorMaySpawn(readConfig().orchestratorMaySpawn === true);
+  installCrossFloorHandler(hive, () => 1, () => {
+    const primary = [...floorsByWcId.values()].find((rt) => rt.isPrimary);
+    return primary ? summarizeFloor(primary).displayName : 'Floor 1';
+  });
   // An app-start marker in the event log. log.jsonl had twelve event kinds and
   // none of them meant "the app restarted", so a relaunch, and more importantly a
   // switch between a packaged build and a local one, was invisible to every agent
@@ -6714,27 +6981,19 @@ const HOOK_HEALTH_MS = 15_000;
 let workerWakeTimer: ReturnType<typeof setInterval> | null = null;
 let hookHealthTimer: ReturnType<typeof setInterval> | null = null;
 
-/** Type the renderer's guarded nudge into one worker's PTY — text first, Enter a
- *  tick later (the exact submitToPty pattern: a single-chunk write would land the
- *  "\r" inside the input box and never submit). Best-effort + never throws. */
-function nudgeWorker(ptyId: string, ids: string[] = []): void {
-  // Same text the renderer queues (#187's inboxNudgeText), so the two wake paths
-  // produce byte-identical nudges: the queue's one-pending rule recognises either
-  // via isInboxNudge, and a watchdog nudge names its ids so the agent can still
-  // tell "I filed this last turn" from "woken for nothing".
-  const wrote = ptyManager.write(ptyId, inboxNudgeText(ids));
-  if (!wrote.ok) { console.warn(`[worker-wake] write failed for ${ptyId}: ${wrote.error}`); return; }
-  setTimeout(() => {
-    try {
-      const submitted = ptyManager.write(ptyId, '\r');
-      if (!submitted.ok) console.warn(`[worker-wake] submit failed for ${ptyId}: ${submitted.error}`);
-    } catch (e) { console.error('[worker-wake] submit threw:', e); }
-  }, 140);
+function nudgeWorker(ptyId: string, ids: string[], provider: AgentProvider, owner = primaryWebContents(), validate = () => true): void {
+  if (!owner) return;
+  const key = owner.id + ':' + ptyId;
+  if (terminalSubmissions.has(key)) return;
+  void submitTerminal(owner, ptyId, inboxNudgeText(ids), provider, 250, validate)
+    .catch((error) => console.warn('[worker-wake]', error));
 }
 
 /** Re-arm quota-paused agents when their provider window resets. */
 function runQuotaWakeBeat(): void {
   if (!hive.enabled()) return;
+  const floor = floorForWebContents(primaryWebContents());
+  if (floor && floorSleepState(floor)) return;
   const reg = hive.registry();
   const now = Date.now();
   const facts = quotaWake.agentIds().flatMap((agentId) => {
@@ -6748,7 +7007,7 @@ function runQuotaWakeBeat(): void {
     const usage = telemetry.getAgentUsage(agentId);
     const activityAt = activityEvidenceAt({ usage, spans: telemetry.getSpans(agentId) });
     const quietMs = ptyManager.idleFor(ptyId) ?? 0;
-    const lastRendererWrite = lastRendererPtyWriteAt.get(ptyId) ?? 0;
+    const lastRendererWrite = lastRendererPtyWriteAt.get((primaryWebContents()?.id ?? 0) + ':' + ptyId) ?? 0;
     return [{
       agentId, ptyId,
       idle: quietMs >= QUOTA_WAKE_IDLE_MS && (!lastRendererWrite || now - lastRendererWrite >= QUOTA_WAKE_IDLE_MS)
@@ -6770,12 +7029,14 @@ function runQuotaWakeBeat(): void {
     // Lift only the quota pause, then wake the PTY once. The event clears the
     // renderer's duplicate nudge and re-arms its per-id dedup for later mail.
     control.pauseAutoDelivery(action.agentId, false);
+    control.quotaExhausted.delete(action.agentId);
     const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
     paused.delete(action.agentId);
     writeConfig({ autoDeliveryPausedAgents: [...paused].sort() });
     workerWake.clearAnnounced(action.agentId, action.inboxIds);
-    try { liveWebContents()?.send('control:quotaWake', { agentId: action.agentId, inboxIds: action.inboxIds, attempt: action.attempt }); } catch { /* renderer may be gone */ }
-    nudgeWorker(ptyId, action.inboxIds);
+    quotaOutputTail.delete((primaryWebContents()?.id ?? 0) + ':' + action.agentId);
+    try { primaryWebContents()?.send('control:quotaWake', { agentId: action.agentId, inboxIds: action.inboxIds, attempt: action.attempt }); } catch { /* renderer may be gone */ }
+    nudgeWorker(ptyId, action.inboxIds, inferAgentProvider(reg.agents[action.agentId]?.command ?? '', reg.agents[action.agentId]?.provider));
     console.log(`[quota-wake] nudged ${action.agentId} after reset (attempt ${action.attempt}/${3})`);
   }
   const states = quotaWake.snapshot();
@@ -6794,72 +7055,49 @@ function runQuotaWakeBeat(): void {
  *  same nudge the renderer would have. Orchestrator is never a candidate (its heartbeat
  *  path already re-engages it). */
 function runWorkerWakeBeat(): void {
+  settleSleepingFloors();
   runQuotaWakeBeat();
-  if (!hive.enabled()) return;
-  const reg = hive.registry();
-  if (!reg?.agents || !reg.orchestratorId) return;
-  const now = Date.now();
-  const facts: WorkerWakeFacts[] = [];
-  for (const [agentId, a] of Object.entries(reg.agents)) {
-    if (agentId === reg.orchestratorId || a?.archived || a?.onHold) continue;
-    const ptyId = ptyForAgent(agentId);
-    if (!ptyId) continue;
-    const snap = control.snapshot(agentId);
-    const mail = hive.inbox(agentId);
-    // Oldest pending message: the stall rule measures how long the worker has
-    // ignored its mail, and telemetry says whether it has done ANY turn since.
-    let oldestMailAt = 0;
-    for (const m of mail) {
-      const t = Date.parse(m.created_at ?? '');
-      if (Number.isFinite(t) && (oldestMailAt === 0 || t < oldestMailAt)) oldestMailAt = t;
+  for (const rt of floorsByWcId.values()) {
+    if (!rt.hive.enabled() || rt.webContents.isDestroyed() || floorSleepState(rt) === 'sleeping') continue;
+    const watchdog = rt.isPrimary ? workerWake : secondaryWatchdog(rt.webContents);
+    const reg = rt.hive.registry();
+    const live = ptyManager.list(rt.webContents);
+    const now = Date.now();
+    const facts: WorkerWakeFacts[] = [];
+    for (const pty of live) {
+      const agentId = rt.ptyToAgent.get(pty.id);
+      const agent = agentId ? reg.agents[agentId] : undefined;
+      if (!agentId || !agent || agent.archived || agent.onHold) continue;
+      if (agentId === reg.orchestratorId && rt.wcId === activeFloorWcId && !floorSleepState(rt)) continue;
+      const key = rt.wcId + ':' + pty.id;
+      if (terminalSubmissions.has(key) || now - (lastRendererPtyWriteAt.get(key) ?? 0) < 35_000) continue;
+      const snap = rt.control.snapshot(agentId);
+      const inbox = rt.hive.inbox(agentId);
+      const oldestMailAt = inbox.reduce((oldest, msg) => Math.min(oldest, Date.parse(msg.created_at) || Infinity), Infinity);
+      const usage = rt.isPrimary ? telemetry.getAgentUsage(agentId) : null;
+      facts.push({
+        agentId, ptyId: pty.id, lastOutputAt: pty.lastOutputAt,
+        inboxIds: inbox.map((msg) => msg.id),
+        autoDeliveryPaused: snap.autoDeliveryPaused || rt.control.quotaExhausted.has(agentId),
+        paused: snap.paused, halted: snap.halted,
+        lastActivityAt: activityEvidenceAt({ usage, spans: rt.isPrimary ? telemetry.getSpans(agentId) : [] }),
+        hasTelemetry: usage !== null,
+        oldestMailAt: Number.isFinite(oldestMailAt) ? oldestMailAt : 0
+      });
     }
-    // One telemetry read per worker per beat: with no live OTel the collector
-    // falls back to the transcript (registry + transcript directory reads).
-    const usage = telemetry.getAgentUsage(agentId);
-    facts.push({
-      agentId,
-      isOrchestrator: agentId === reg.orchestratorId,
-      ptyId,
-      lastOutputAt: ptyManager.lastOutputAt(ptyId) ?? 0,
-      inboxIds: mail.map((message) => message.id).filter(Boolean),
-      autoDeliveryPaused: snap.autoDeliveryPaused,
-      paused: snap.paused,
-      halted: snap.halted,
-      // A turn the CLI demonstrably took: a tool span, or a usage sample WITH
-      // tokens. The zero-token sample stamped at session start is not one —
-      // but it does prove the CLI exports telemetry (Claude Code only), which
-      // is what lets the stall rule read "no turn" as evidence. Other engines
-      // show their turns through hook events, which the watchdog hears itself.
-      lastActivityAt: activityEvidenceAt({ usage, spans: telemetry.getSpans(agentId) }),
-      hasTelemetry: usage !== null,
-      oldestMailAt
-    });
-  }
-  const nudged = new Set(workerWake.decide(facts, now));
-  for (const agentId of nudged) {
-    const ptyId = ptyForAgent(agentId);
-    if (!ptyId) continue;
-    // Re-read at delivery time, not from the facts snapshot: the agent may have
-    // drained the mail during the beat, and a nudge naming ids it already filed
-    // is the exact staleness #187 exists to stop.
-    const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
-    if (!ids.length) { console.log(`[worker-wake] ${agentId} drained before delivery, skipping`); continue; }
-    console.log(`[worker-wake] nudging ${agentId} on ${ptyId} (${ids.length} pending)`);
-    nudgeWorker(ptyId, ids);
-  }
-  // A worker sitting on old mail without a nudge is the failure this watchdog
-  // exists for — say WHY it is being held, once per cooldown, so the log can
-  // never again read "nothing happened" while a worker starves on its inbox.
-  for (const f of facts) {
-    if (nudged.has(f.agentId) || f.inboxIds.length === 0) continue;
-    const mailAge = f.oldestMailAt && f.oldestMailAt > 0 ? now - f.oldestMailAt : 0;
-    if (mailAge < WORKER_WAKE_REPORT_MS) continue;
-    if (!workerWake.shouldReportHold(f.agentId, now)) continue;
-    const hold = workerWake.explain(f, now);
-    const quiet = f.lastOutputAt > 0 ? `${Math.round((now - f.lastOutputAt) / 1000)}s` : 'never';
-    const activeAt = Math.max(f.lastActivityAt ?? 0, workerWake.turnHookAt(f.agentId));
-    const active = activeAt > 0 ? `${Math.round((now - activeAt) / 1000)}s ago` : 'never';
-    console.warn(`[worker-wake] holding ${f.agentId}: ${hold} (mail pending ${Math.round(mailAge / 1000)}s, pty quiet ${quiet}, last activity ${active})`);
+    for (const agentId of watchdog.decide(facts, now)) {
+      const fact = facts.find((entry) => entry.agentId === agentId);
+      const agent = reg.agents[agentId];
+      if (!fact?.ptyId || !agent) continue;
+      nudgeWorker(fact.ptyId, [...fact.inboxIds], inferAgentProvider(agent.command ?? '', agent.provider), rt.webContents,
+        () => {
+          const controlState = rt.control.snapshot(agentId);
+          const lastInput = lastRendererPtyWriteAt.get(rt.wcId + ':' + fact.ptyId) ?? 0;
+          return Date.now() - lastInput >= 35_000 && !controlState.paused && !controlState.halted
+            && !controlState.autoDeliveryPaused && !rt.control.quotaExhausted.has(agentId)
+            && !watchdog.isHumanPromptActive(agentId) && rt.hive.inbox(agentId).length > 0;
+        });
+    }
   }
 }
 

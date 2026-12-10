@@ -205,6 +205,8 @@ export interface OpenFloorOptions {
   squad?: FloorSquadPreset | null;
   /** Theme for this floor only; does not change the application's default theme. */
   theme?: string | null;
+  /** Enable remote control when agents start on this floor. */
+  remoteControlAtStartup?: boolean;
 }
 
 export interface FloorLayoutDefinition {
@@ -281,6 +283,7 @@ export function rememberFloorLayout(
 }
 
 export interface FloorSummary {
+  sleepState?: 'settling' | 'sleeping';
   floorNumber: number;
   webContentsId: number;
   home: string | null;

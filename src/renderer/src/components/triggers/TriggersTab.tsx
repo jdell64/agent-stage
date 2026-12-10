@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SchedulesSection } from './SchedulesSection';
 import { ContextSection } from './ContextSection';
@@ -23,6 +23,31 @@ export function TriggersTab() {
   const [contextSummary, setContextSummary] = useState('');
   const [webhooksSummary, setWebhooksSummary] = useState('');
   const [orgSummary, setOrgSummary] = useState('');
+  const [memoryEnabled, setMemoryEnabled] = useState(true);
+  const [memoryInterval, setMemoryInterval] = useState(10080);
+  const [memoryResult, setMemoryResult] = useState('');
+  const [memoryBusy, setMemoryBusy] = useState(false);
+
+  useEffect(() => {
+    void window.cth.getConfig().then((config) => {
+      setMemoryEnabled(config.reflectEnabled !== false);
+      setMemoryInterval(Math.round((config.reflectIntervalMs ?? 604_800_000) / 60_000));
+    }).catch(() => setMemoryResult('Could not load memory cleanup settings.'));
+  }, []);
+
+  const scanMemory = async () => {
+    setMemoryBusy(true);
+    try {
+      const results = await window.cth.reflectNow();
+      const condensed = results.filter((result) => result.condensed).length;
+      const failed = results.filter((result) => !result.condensed).length;
+      setMemoryResult(`Scan complete: ${condensed} condensed${failed ? `, ${failed} could not be condensed` : ''}.`);
+    } catch {
+      setMemoryResult('Memory cleanup could not be started.');
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
 
   return (
     <Scroll>
@@ -36,6 +61,18 @@ export function TriggersTab() {
         defaultOpen
       >
         <SchedulesSection onSummary={setSchedulesSummary} />
+      </TriggerCard>
+
+      <TriggerCard
+        title="Memory cleanup"
+        blurb="Condense older agent memories when they grow large."
+        summary={memoryEnabled ? (memoryInterval === 10080 ? 'Weekly' : `Every ${memoryInterval} min`) : 'Off'}
+      >
+        <Muted>{memoryEnabled ? `Checks this floor ${memoryInterval === 10080 ? 'weekly' : `every ${memoryInterval} minutes`} and condenses memories that exceed the size or section threshold.` : 'Automatic memory cleanup is disabled.'}</Muted>
+        <button type="button" disabled={memoryBusy} onClick={() => void scanMemory()} style={{ marginTop: 10, cursor: memoryBusy ? 'wait' : 'pointer' }}>
+          {memoryBusy ? 'Checking memories…' : 'Check memories now'}
+        </button>
+        {memoryResult && <div role="status" style={{ marginTop: 8 }}>{memoryResult}</div>}
       </TriggerCard>
 
       <TriggerCard
