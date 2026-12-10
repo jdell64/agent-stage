@@ -138,17 +138,31 @@ export class MemoryReflector {
 
   start(): void {
     if (this.started) return;
-    if (!this.getSettings().enabled) return;
-    if (!this.getHome()) return;
+    const settings = this.getSettings();
+    const home = this.getHome();
+    if (!settings.enabled || !home) return;
     this.started = true;
-    // First scan one interval out, not on boot, so launch isn't competing with an
-    // LLM call (and a freshly-restored home isn't condensed before it's mined).
-    const ms = Math.max(60_000, this.getSettings().intervalMs);
-    this.timer = setInterval(() => { void this.reflectNow(); }, ms);
+    const ms = Math.min(2_147_483_647, Math.max(60_000, settings.intervalMs));
+    // Keep the schedule across app restarts; otherwise a weekly timer would never
+    // fire on installations that are closed more often than once a week.
+    const stamp = join(home, 'hive', '.memory-reflect-last-scan');
+    let last = 0;
+    try { last = Number(readFileSync(stamp, 'utf8')) || 0; } catch { /* first run */ }
+    if (last <= 0 || last > Date.now()) {
+      last = Date.now();
+      try { mkdirSync(dirname(stamp), { recursive: true }); writeFileSync(stamp, String(last), 'utf8'); } catch { /* timer still works this session */ }
+    }
+    const run = () => {
+      if (!this.started) return;
+      try { writeFileSync(stamp, String(Date.now()), 'utf8'); } catch { /* best effort */ }
+      void this.reflectNow();
+      this.timer = setTimeout(run, ms);
+    };
+    this.timer = setTimeout(run, Math.max(0, last + ms - Date.now()));
   }
 
   stop(): void {
-    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
     this.started = false;
   }
 

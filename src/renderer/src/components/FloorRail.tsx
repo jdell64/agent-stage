@@ -131,8 +131,8 @@ export function FloorRail({
               <button
                 type="button"
                 onClick={() => onSelectFloor(fl.floorNumber)}
-                title={`Floor ${fl.floorNumber}${fl.layoutName ? ` · ${fl.layoutName}` : ''}: ${fl.displayName ?? fl.folderName} (${fl.displayPath}) — ${fl.workingCount} working, ${fl.agentCount} total`}
-                aria-label={`Floor ${fl.floorNumber}${fl.layoutName ? `, ${fl.layoutName}` : ''}: ${fl.folderName}`}
+                title={`Floor ${fl.floorNumber}: ${fl.displayName ?? fl.folderName} — ${fl.sleepState === 'sleeping' ? 'Sleeping' : fl.sleepState === 'settling' ? 'Preparing to sleep' : fl.workingCount ? `${fl.workingCount} agents working` : 'Idle'}`}
+                aria-label={`Floor ${fl.floorNumber}, ${fl.displayName ?? fl.folderName}, ${fl.sleepState === 'sleeping' ? 'sleeping' : fl.sleepState === 'settling' ? 'preparing to sleep' : fl.workingCount ? `${fl.workingCount} agents working` : 'idle'}`}
                 aria-current={isCurrent ? 'page' : undefined}
                 style={{
                   position: 'relative',
@@ -178,7 +178,7 @@ export function FloorRail({
                     whiteSpace: 'nowrap'
                   }}
                 >
-                  {fl.shortTag}
+                  {fl.sleepState === 'sleeping' ? 'Zzz' : fl.shortTag}
                 </span>
               </button>
 
@@ -186,6 +186,7 @@ export function FloorRail({
               {fl.workingCount > 0 && (
                 <span
                   title={`${fl.workingCount} agent${fl.workingCount === 1 ? '' : 's'} actively working on Floor ${fl.floorNumber}`}
+                  aria-hidden="true"
                   style={{
                     position: 'absolute',
                     top: -4,

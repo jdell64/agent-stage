@@ -52,6 +52,7 @@ export function FloorsModal({
   const [renaming, setRenaming] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmReset, setConfirmReset] = useState<number | null>(null);
+  const [sleepError, setSleepError] = useState('');
   const renameRef = useRef<HTMLInputElement | null>(null);
   // Escape cancels a rename, but unmounting the focused input also fires blur; this latch stops that blur saving it.
   const skipCommit = useRef(false);
@@ -186,6 +187,9 @@ export function FloorsModal({
             <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12.5, color: '#a89f93' }}>
               {floors.length} floor{floors.length === 1 ? '' : 's'}
             </span>
+            <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 11, color: '#a89f93' }}>
+              Green number = agents working
+            </span>
           </div>
           <button
             type="button"
@@ -224,13 +228,16 @@ export function FloorsModal({
         </button>
 
         {/* Every floor, stacked */}
+        {sleepError && <div role="alert">{sleepError}</div>}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {floors.map((fl) => {
             const isCurrent = fl.floorNumber === currentFloorNumber;
             const isSelected = fl.floorNumber === selected;
             const title = fl.displayName ?? fl.folderName ?? `Floor ${fl.floorNumber}`;
             const statusLabel =
-              fl.workingCount > 0
+              fl.sleepState === 'sleeping' ? 'Zzz · Sleeping'
+                : fl.sleepState === 'settling' ? 'Preparing to sleep'
+                : fl.workingCount > 0
                 ? `${fl.workingCount} working`
                 : fl.agentCount > 0
                   ? `${fl.agentCount} idle`
@@ -362,6 +369,16 @@ export function FloorsModal({
                     />
                     {statusLabel}
                   </span>
+
+                  <button type="button" style={actionBtn} onClick={(e) => {
+                    e.stopPropagation();
+                    setSleepError('');
+                    void window.cth.floors.setSleeping(fl.floorNumber, !fl.sleepState)
+                      .then((result) => { if (!result.ok) setSleepError(result.error ?? 'Could not change floor state.'); })
+                      .catch(() => setSleepError('Could not change floor state.'));
+                  }}>
+                    {fl.sleepState === 'settling' ? 'Cancel sleep' : fl.sleepState === 'sleeping' ? 'Wake floor' : 'Sleep floor'}
+                  </button>
 
                   <button
                     type="button"

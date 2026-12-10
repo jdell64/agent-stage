@@ -301,6 +301,8 @@ export interface HarnessConfig {
    *  src/main/config.ts. */
   mcpDefaults?: { [id: string]: { enabled: boolean } };
   semanticMemory: boolean;
+  reflectEnabled?: boolean;
+  reflectIntervalMs?: number;
   embeddingModel: 'minilm' | 'embeddinggemma';
   missions?: ScheduledMission[];
   opsStandupSeeded?: boolean;
@@ -597,6 +599,8 @@ const api = {
     ipcRenderer.invoke('pty:spawn', opts),
   writePty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:write', id, data),
+  submitPty: (id: string, text: string, provider: AgentProvider, settleMs: number): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('pty:submit', id, text, provider, settleMs),
   resizePty: (id: string, cols: number, rows: number): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:resize', id, cols, rows),
   redrawPty: (id: string): Promise<{ ok: boolean; error?: string }> =>
@@ -1041,6 +1045,9 @@ const api = {
 
   floors: {
     list: (): Promise<FloorsSnapshot> => ipcRenderer.invoke('floors:list'),
+    setSleeping: (floorNumber: number, sleep: boolean): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('floors:setSleeping', floorNumber, sleep),
+    remoteControlAtStartup: (): Promise<boolean> => ipcRenderer.invoke('floors:remoteControlAtStartup'),
     reorder: (floorNumbers: number[]): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('floors:reorder', floorNumbers),
     /** Open a floor: a bare folder path (legacy) or the New Floor options `{ home, name, squad }`. */

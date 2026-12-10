@@ -589,7 +589,7 @@ export class HookServer {
       // path bypassed terminal-draft/HITL safety and could spend credits while a
       // user was answering a question. Inbox files remain durable; the renderer
       // wakes the agent later through its guarded idle-only delivery path.
-      this.notify(agentId ?? 'Agent', 'finished — idle');
+      if (!this.control?.quotaExhausted.has(agentId)) this.notify(agentId, 'finished — idle');
       this.emit(agentId, event, p);
       return {};
     }
@@ -710,7 +710,9 @@ export class HookServer {
       (p.notification_type === 'idle' ||
         (p.message ?? '').toLowerCase().includes('waiting for your input'))
     ) {
-      this.notify(agentId ?? 'Agent', p.message ?? 'needs your attention');
+      if (!agentId || !this.control?.quotaExhausted.has(agentId)) {
+        this.notify(agentId ?? 'Agent', p.message ?? 'needs your attention');
+      }
     }
 
     // Forward everything else to the renderer so avatars reflect real activity.

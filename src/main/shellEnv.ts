@@ -151,11 +151,12 @@ export function resolveCommand(command: string): string {
     // (libuv resolves it to where.exe via PATHEXT) keeps cmd.exe out of the loop.
     try {
       const res = spawnSync('where', [command], { encoding: 'utf8', timeout: 3000 });
-      const path = (res.stdout ?? '').trim().split(/\r?\n/)[0];
-      if (path && existsSync(path)) return path;
+      const path = (res.stdout ?? '').split(/\r?\n/).map((line) => line.trim())
+        .find((candidate) => /\.(exe|com|cmd|bat)$/i.test(candidate) && existsSync(candidate));
+      if (path) return path;
     } catch { /* fall through */ }
     const winCandidates = windowsFallbackCandidates(command);
-    for (const c of winCandidates) if (existsSync(c)) return c;
+    for (const c of winCandidates) if (/\.(exe|com|cmd|bat)$/i.test(c) && existsSync(c)) return c;
     return command;
   }
   const which = captureFromLoginShell(`which ${command}`);

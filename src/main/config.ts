@@ -442,8 +442,10 @@ export interface HarnessConfig {
   // ─── Memory reflection (the janitor's condense half) ───────────────────────
   /** Master toggle for the in-process MemoryReflector. Default on. */
   reflectEnabled?: boolean;
-  /** How often to scan agent memory.md files for condensing (default 30 min). */
+  /** How often to scan agent memory.md files for condensing (default weekly). */
   reflectIntervalMs?: number;
+  /** One-time migration from the former 30-minute default. */
+  reflectWeeklyDefaultMigrated?: boolean;
   /** Condense when bytes exceed this percent of the 128 KB budget (matches the
    *  janitor's TRIGGER_PCT). DECIDED: 50. */
   reflectByteTriggerPct?: number;
@@ -513,7 +515,8 @@ const DEFAULTS: HarnessConfig = {
   // dark until an agent's memory crosses one of these (the verify gate is the
   // safety for the LLM step). Thresholds DECIDED by orchestrator 2026-06-06.
   reflectEnabled: true,
-  reflectIntervalMs: 1_800_000,
+  reflectIntervalMs: 604_800_000,
+  reflectWeeklyDefaultMigrated: true,
   reflectByteTriggerPct: 50,
   reflectSectionTrigger: 50,
   reflectRecentKeep: 12,
@@ -632,6 +635,10 @@ export function readConfig(): HarnessConfig {
   try {
     const raw = readFileSync(p, 'utf8');
     const parsed = migrateConfig(JSON.parse(raw)) as Partial<HarnessConfig>;
+    if (parsed.reflectWeeklyDefaultMigrated !== true) {
+      if (parsed.reflectIntervalMs === 1_800_000) parsed.reflectIntervalMs = 604_800_000;
+      parsed.reflectWeeklyDefaultMigrated = true;
+    }
     const merged = withTriggerDefaults({ ...DEFAULTS, ...parsed });
     if (merged.officeTheme) {
       merged.officeTheme = normalizeThemeId(merged.officeTheme);

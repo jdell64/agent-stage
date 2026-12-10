@@ -108,6 +108,7 @@ export function App() {
   const [newFloorOpen, setNewFloorOpen] = useState(false);
   const [floorNote, setFloorNote] = useState<string | null>(null);
   const [floorsSnapshot, setFloorsSnapshot] = useState<FloorsSnapshot | null>(null);
+  const currentFloor = floorsSnapshot?.floors.find((floor) => floor.floorNumber === floorsSnapshot.currentFloorNumber);
   const lastReportedAgents = useRef('');
 
   // Subscribe to the shared floor list from this isolated floor renderer.
@@ -343,7 +344,7 @@ export function App() {
   // off until the user opens a hive in the launch picker (passing null no-ops the
   // hook) so the orchestrator doesn't boot against the current home while the user may be
   // about to switch to a different one.
-  useHive(hiveOpened ? config : null);
+  useHive(hiveOpened ? config : null, currentFloor?.sleepState);
 
   // Pre-warm a persistent terminal for every live agent so its output is
   // buffered from spawn. Switching agents then re-attaches an already-rendered
@@ -655,8 +656,12 @@ export function App() {
           overflow: 'hidden', transition: 'flex-basis 180ms ease'
         }}>
           <div id="office-view-canvas" style={{ position: 'absolute', inset: 0, display: viewScreenCollapsed ? 'none' : 'block' }}>
-            <OfficeFloor isMinimized={viewScreenCollapsed} />
-            <MemoryPanel />
+            {currentFloor?.sleepState === 'sleeping' ? (
+              <div style={{ height: '100%', background: '#171719', color: '#ddd', display: 'grid', placeContent: 'center', gap: 12, textAlign: 'center' }}>
+                <strong>Zzz · Floor sleeping</strong>
+                <button type="button" onClick={() => void window.cth.floors.setSleeping(currentFloor.floorNumber, false)}>Wake floor</button>
+              </div>
+            ) : <><OfficeFloor isMinimized={viewScreenCollapsed} /><MemoryPanel /></>}
           </div>
           {viewScreenCollapsed ? (
             <button
@@ -770,7 +775,9 @@ export function App() {
         </div>
       </div>
 
-      <AgentStrip config={config} />
+      <div style={currentFloor?.sleepState === 'sleeping' ? { filter: 'grayscale(1)', opacity: 0.5 } : { display: 'contents' }}>
+        <AgentStrip config={config} />
+      </div>
         </div>
       </div>
 

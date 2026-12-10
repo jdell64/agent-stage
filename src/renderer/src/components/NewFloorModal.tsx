@@ -34,6 +34,7 @@ export function NewFloorModal({ onClose, onCreate }: NewFloorModalProps) {
   // Until the user types their own alias, the name follows the chosen folder.
   const [nameTouched, setNameTouched] = useState(false);
   const [squad, setSquad] = useState<FloorSquadPreset>('standard');
+  const [remoteControlAtStartup, setRemoteControlAtStartup] = useState(false);
   const [themes, setThemes] = useState<PackSummary[]>([]);
   const [theme, setTheme] = useState<string>(DEFAULT_THEME_ID);
   const [themeCharacters, setThemeCharacters] = useState<string[]>([]);
@@ -108,7 +109,7 @@ export function NewFloorModal({ onClose, onCreate }: NewFloorModalProps) {
     if (!canOpen) return;
     setBusy(true);
     setError(null);
-    const res = await onCreate({ home: home.trim(), name: effectiveName, squad, theme });
+    const res = await onCreate({ home: home.trim(), name: effectiveName, squad, theme, remoteControlAtStartup });
     if (!res.ok) {
       setBusy(false);
       setError(res.error ?? 'Could not open the floor.');
@@ -331,6 +332,14 @@ export function NewFloorModal({ onClose, onCreate }: NewFloorModalProps) {
               })}
             </div>
           </section>
+
+          <label style={{ ...card, display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer' }}>
+            <input type="checkbox" checked={remoteControlAtStartup} onChange={(e) => setRemoteControlAtStartup(e.target.checked)} />
+            <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13 }}>
+              Enable remote control at startup
+              <span style={{ display: 'block', marginTop: 4, color: '#8c8379', fontSize: 11 }}>Start remote sessions for supported agents on this floor.</span>
+            </span>
+          </label>
 
           {error && <div role="alert" style={{ color: '#e07a72', fontFamily: 'var(--cth-font-ui)', fontSize: 12.5 }}>{error}</div>}
         </div>

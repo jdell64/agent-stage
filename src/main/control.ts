@@ -41,6 +41,7 @@ interface AgentControl {
 }
 
 export class ControlRegistry {
+  readonly quotaExhausted = new Set<string>();
   private readonly map = new Map<string, AgentControl>();
 
   private ensure(id: string): AgentControl {

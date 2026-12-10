@@ -13,8 +13,7 @@ import {
   buildRemoteControlSessionName,
   clearCommandForProvider,
   compactionCommandForProvider,
-  remoteControlCommandForProvider,
-  terminalReadyToReceive
+  remoteControlCommandForProvider
 } from '../../../shared/providerAutomation';
 import { DEFAULT_CONTEXT_TRIGGER, type ContextRule } from '../../../shared/triggers';
 import type { AgentProvider } from '../../../shared/agentProvider';
@@ -88,94 +87,10 @@ function initialOrchestratorPrompt(orchestratorName: string): string {
   ].join('\n');
 }
 
-// Per-pty submission chain. Every submitToPty for a given pty is appended here so
-// two callers (e.g. the boot sequence's /remote-control and the inbox-wake nudge)
-// can NEVER interleave their text + Enter — which jammed them onto one line and
-// produced "Unknown command: /remote-control<next prompt>".
-const writeChains = new Map<string, Promise<void>>();
-const readyPids = new Map<string, number>();
-
-async function waitForTerminalReady(
-  ptyId: string,
-  provider: AgentProvider,
-  timeoutMs = 30_000
-): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const live = await window.cth.listPtys();
-    const pty = live.find((entry) => entry.id === ptyId);
-    if (!pty) throw new Error(`PTY exited before becoming ready: ${ptyId}`);
-    if (readyPids.get(ptyId) === pty.pid) return;
-    if (terminalReadyToReceive(pty.hasOutput, Date.now() - started, provider)) {
-      readyPids.set(ptyId, pty.pid);
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`PTY did not become ready within ${timeoutMs}ms: ${ptyId}`);
-}
-
-/**
- * Type a line into an agent's Claude Code TUI and actually submit it.
- *
- * Writing the text and the carriage return in a single chunk makes the TUI
- * treat the whole thing as a paste, so the "\r" lands as a newline inside the
- * input box instead of submitting — the command just sits there as text. We
- * send the text first, then the Enter as a separate keystroke a tick later so
- * the prompt is registered and executed. Idle autonomous agents thus act on a
- * dispatched instruction on their own.
- *
- * Submissions to the same pty are serialized (and each settles for `settleMs`
- * after Enter) so concurrent callers can't jam their input together.
- *
- * The text is wrapped in bracketed-paste markers (ESC[200~ … ESC[201~) so the
- * TUI treats it as ONE paste: embedded newlines land as literal newlines in the
- * input box. Without them, every "\n" in a multi-line message acted as Enter —
- * the message submitted line-by-line in fragments (the agent saw only the last
- * chunk). The closing Enter, sent a tick later, submits the whole block. (#24) */
-function submitToPty(
-  ptyId: string,
-  text: string,
-  provider: AgentProvider,
-  settleMs = 250
-): Promise<void> {
-  const prev = writeChains.get(ptyId) ?? Promise.resolve();
-  const next = prev.catch(() => { /* a failed prior write must not stall the chain */ }).then(async () => {
-    await waitForTerminalReady(ptyId, provider);
-    // Bracketed paste (ESC[200~ … ESC[201~) only matters for MULTI-LINE text, so a
-    // stray "\n" doesn't submit early (#24). Single-line text (nudges, slash
-    // commands) is sent raw — some TUIs (Antigravity's agy) treat the paste
-    // markers as literal input and never submit, so skipping them is more robust.
-    const payload = text.includes('\n') ? `\x1b[200~${text}\x1b[201~` : text;
-    // writePty NEVER rejects for a dead pty — it resolves { ok:false, error:
-    // 'no pty: …' } — so an unchecked await here made every failed delivery look
-    // successful (the queue-drain then destroyed the message it had already
-    // popped, #36). Surface the failure as a rejection; the chain itself is
-    // immune (the prev.catch above absorbs it for the next writer).
-    const wrote = await window.cth.writePty(ptyId, payload);
-    if (!wrote?.ok) throw new Error(wrote?.error ?? `pty write failed: ${ptyId}`);
-    // Codex's ratatui composer SWALLOWS a CR that arrives while it is still
-    // ingesting the just-written input (its status line repaints continuously),
-    // so the stock prompt-then-\r at 140ms left the text sitting UNSENT until a
-    // human pressed Enter — the per-turn "manual nudge" codex workers needed.
-    // Verified live on a real worker: a LATE \r submits the sitting text, and a
-    // \r on an already-empty composer is a harmless no-op. So for codex, wait
-    // longer before the CR and send a SECOND one — the redundant CR lands on an
-    // empty composer (no-op) when the first submit already took, and rescues the
-    // case where the first was still swallowed. LOCAL PATCH — drop when the
-    // upstream 0.5.6 codex auto-advance fix lands. (#codex-submit)
-    const isCodex = provider === 'codex';
-    await new Promise((r) => setTimeout(r, isCodex ? 450 : 140));
-    const submitted = await window.cth.writePty(ptyId, '\r');
-    if (!submitted?.ok) throw new Error(submitted?.error ?? `pty write failed: ${ptyId}`);
-    if (isCodex) {
-      await new Promise((r) => setTimeout(r, 200));
-      await window.cth.writePty(ptyId, '\r');
-    }
-    await new Promise((r) => setTimeout(r, settleMs));
-  });
-  writeChains.set(ptyId, next);
-  return next;
+// Main owns the paste and Enter sequence so hidden floors can submit reliably.
+async function submitToPty(ptyId: string, text: string, provider: AgentProvider, settleMs = 250): Promise<void> {
+  const result = await window.cth.submitPty(ptyId, text, provider, settleMs);
+  if (!result.ok) throw new Error(result.error ?? 'Terminal submission failed');
 }
 
 /** Wrap a user message as an enrich task for the assistant. The assistant's
@@ -298,7 +213,9 @@ function passesContextPressure(a: Agent, rule: ContextRule): boolean {
  *   3. wakes idle agents that have unread inbox messages so collaboration
  *      doesn't stall while an agent sits at its prompt.
  */
-export function useHive(config: HarnessConfig | null): void {
+export function useHive(config: HarnessConfig | null, sleepState?: 'settling' | 'sleeping'): void {
+  const floorSleepState = useRef(sleepState);
+  floorSleepState.current = sleepState;
   // Per-agent dedup for the inbox-wake nudge: every inbox message id we have
   // already nudged this agent about. A SET, not a high-water mark.
   //
@@ -561,32 +478,30 @@ export function useHive(config: HarnessConfig | null): void {
       useStore.getState().addAgent(orchestrator);
       useStore.getState().setOrchestratorStatus('ready');
 
-      // Kick the orchestrator off once his TUI is up. Always re-enable remote control so
-      // the human can approve permission prompts from their phone (best-effort — a
-      // failed/unknown slash command just prints to his terminal and is harmless).
-      // Then, ONLY on a genuinely fresh spawn, hand him the orientation prompt —
-      // a RESUMED the orchestrator already has his full context and must not be re-oriented
-      // mid-thread (that would reset the floor's situational awareness). Both go
-      // through the per-pty submit chain, so they're strictly sequential and can't
-      // jam together; the boot-grace window keeps the inbox-wake/drain loops off
-      // the orchestrator until he's settled. The live-PTY branch above skips this entirely.
+      // Kick the orchestrator off once his TUI is up. Enable remote control only
+      // when this floor opted in (best-effort for unsupported CLI versions).
+      // A fresh session gets orientation; a resumed session gets an inbox check.
+      // Boot grace holds normal queue delivery until startup finishes.
       const resumedOrchestrator = res.resumed === true;
       bootGraceUntil.current[ORCHESTRATOR_ID] = Date.now() + BOOT_GRACE_MS;
       void (async () => {
         try {
           const remoteSession = res.remoteControlSessionName || launchSessionName;
-          const remoteCommand = remoteControlCommandForProvider(orchestratorProvider, remoteSession);
+          const remoteEnabled = await window.cth.floors.remoteControlAtStartup().catch(() => false);
+          const remoteCommand = remoteEnabled ? remoteControlCommandForProvider(orchestratorProvider, remoteSession) : null;
           if (remoteCommand) {
             // settleMs pauses the chain ~1.5s after /remote-control before the
-            // orientation prompt (fresh spawns only) is submitted next.
+            // startup prompt is submitted next.
             await submitToPty(ORCHESTRATOR_PTY, remoteCommand, orchestratorProvider, REMOTE_CONTROL_SETTLE_MS);
           }
-          if (!cancelled && !resumedOrchestrator) {
+          if (!cancelled) {
             // A type-into-tui orchestrator (Crush) can't ride its hive protocol on argv, so the
             // main process hands it back as seedPrompt — type it FIRST (identity), then
-            // the orientation kick. Serialized via writeChains so they can't jam. (ondev-b)
-            if (res.seedPrompt) await submitToPty(ORCHESTRATOR_PTY, res.seedPrompt, orchestratorProvider);
-            await submitToPty(ORCHESTRATOR_PTY, initialOrchestratorPrompt(orchestratorName), orchestratorProvider);
+            // the orientation kick. Main serializes the terminal writes.
+            if (!resumedOrchestrator && res.seedPrompt) await submitToPty(ORCHESTRATOR_PTY, res.seedPrompt, orchestratorProvider);
+            await submitToPty(ORCHESTRATOR_PTY, resumedOrchestrator
+              ? "You’re back online as the floor orchestrator. Check your inbox and continue from where you left off."
+              : initialOrchestratorPrompt(orchestratorName), orchestratorProvider);
           }
         } catch { /* PTY may have died during startup */ }
         finally { bootGraceUntil.current[ORCHESTRATOR_ID] = 0; }
@@ -740,7 +655,7 @@ export function useHive(config: HarnessConfig | null): void {
         const marker = `Message: ${msg.id}`;
         if ((messageQueues[target.id] ?? []).some((queued) => queued.text.includes(marker))) return;
         seenTerminalHandoffs.current.add(msg.id);
-        enqueueMessage(target.id, terminalWorkOrderPrompt(msg));
+        enqueueMessage(target.id, terminalWorkOrderPrompt(msg), { floorControl: msg.from === 'floor-control' });
         return;
       }
       seenTerminalHandoffs.current.add(msg.id);
@@ -851,37 +766,6 @@ export function useHive(config: HarnessConfig | null): void {
     return () => clearInterval(iv);
   }, [config?.onboardingComplete]);
 
-  // 3a-codex) CODEX SUBMIT SAFETY NET. Codex's ratatui composer accepts a
-  //   standalone CR but SWALLOWS the one submitToPty fires right after typing the
-  //   nudge, so the nudge text SITS UNSENT and the worker stalls until a human
-  //   presses Enter. Verified live on a real worker: a CR sent on its own, a few
-  //   seconds after the text has settled, submits it; a CR on an EMPTY composer is
-  //   a harmless no-op. So for each codex worker whose inbox is non-empty and whose
-  //   PTY has gone quiet (idle, not mid-generation, not awaiting a prompt), fire one
-  //   bare CR — replicating the timing that works, independent of the fragile inline
-  //   submit. LOCAL PATCH — drop with the submitToPty change when the upstream 0.5.6
-  //   codex auto-advance fix lands. (#codex-submit)
-  useEffect(() => {
-    if (!config?.onboardingComplete) return;
-    const QUIET_MS = 5000;
-    const iv = setInterval(async () => {
-      const now = Date.now();
-      const agents = useStore.getState().agents.filter((a) => a.ptyId);
-      for (const a of agents) {
-        if (inferAgentProvider(a.command, a.provider) !== 'codex') continue;
-        if (a.status === 'waiting' || a.status === 'blocked') continue; // don't confirm a prompt
-        if ((bootGraceUntil.current[a.id] ?? 0) >= now) continue;       // let boot settle
-        const quiet = ptyQuietMs(a.ptyId!, now);
-        if (quiet === null || quiet < QUIET_MS) continue;               // unknown or mid-generation
-        try {
-          // #codex-submit: fire for ANY quiet codex agent; objective-seeded workers have an empty inbox, so the old guard left them stuck with unsubmitted text.
-          await window.cth.writePty(a.ptyId!, '\r');                    // no-op if composer already empty
-        } catch { /* dead pty / ignore */ }
-      }
-    }, 6000);
-    return () => clearInterval(iv);
-  }, [config?.onboardingComplete]);
-
   // 3b) Seed a fresh "type-into-tui" worker (Crush) with the hive protocol. Its
   //     bare TUI rejects a positional seed (Cobra reads it as a subcommand →
   //     `Unknown command`), so the main process spawns it bare and hands the
@@ -954,8 +838,12 @@ export function useHive(config: HarnessConfig | null): void {
       wrap?: (m: QueuedMessage) => string
     ): Promise<{ sent: boolean; message?: QueuedMessage }> => {
       const { messageQueues, removeQueuedMessage } = useStore.getState();
-      const next = messageQueues[srcId]?.[0];
+      const queue = messageQueues[srcId] ?? [];
+      const next = floorSleepState.current === 'settling'
+        ? queue.find((entry) => entry.precondition === 'inbox-nonempty' || entry.floorControl)
+        : queue[0];
       if (!next || !target?.ptyId) return { sent: false };
+      if (floorSleepState.current === 'sleeping') return { sent: false };
       const now = Date.now();
       // Idle, or breaker-pinned with a terminal that has genuinely gone quiet.
       // This gate is a don't-type-mid-stream safety check, so `manual` does NOT
@@ -964,6 +852,7 @@ export function useHive(config: HarnessConfig | null): void {
         return { sent: false };
       }
       const control = await window.cth.controlSnapshot(target.id);
+      if (control?.paused || control?.halted) return { sent: false };
       // The pause gate holds everything EXCEPT messages the user explicitly
       // released with "send now" (m.manual) — otherwise a paused floor leaves
       // the queue with no escape hatch at all. Idle/draft/picker safety below
