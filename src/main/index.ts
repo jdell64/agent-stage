@@ -72,7 +72,7 @@ import { applyResumeToArgs, resolveSpawnCommandAndFlags, tokenizeCommand } from 
 import { ControlRegistry } from './control';
 import { WorkerWakeWatchdog, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
 import { QuotaWakeScheduler, QUOTA_WAKE_IDLE_MS, markQuotaNoticeSeen, resetAtForEngine, usageEngineForProvider, type PersistedQuotaWake } from './quotaWake';
-import { inboxNudgeText } from '../shared/hiveNudge';
+import { inboxNudgeText, isInboxNudge } from '../shared/hiveNudge';
 import { resolveOrchestratorName, setThemeOrchestratorName, getThemeOrchestratorName } from '../shared/orchestratorIdentity';
 import { buildRemoteControlSessionName, terminalReadyToReceive } from '../shared/providerAutomation';
 import { fetchHireManifest, readHireManifestFiles } from './hire';
@@ -163,6 +163,11 @@ process.on('unhandledRejection', (reason) => {
 const ptyManager = new PtyManager();
 const interruptLastAt = new Map<string, number>();
 const INTERRUPT_DEBOUNCE_MS = 500;
+// One pasted Codex wake per agent until a turn starts or its mail clears.
+const pendingCodexMail = new Map<string, string[]>();
+function acknowledgeCodexMail(ownerId: number, agentId?: string, event?: string) {
+  if (agentId && event === 'UserPromptSubmit') pendingCodexMail.delete(ownerId + ':' + agentId);
+}
 const lastRendererPtyWriteAt = new Map<string, number>();
 
 function runCodexDaemonCommand(
@@ -384,7 +389,8 @@ const quotaResetTimers = new WeakMap<ControlRegistry, Map<string, NodeJS.Timeout
 hive.setNotificationFilter((id, msg) => muteQuotaNotification(control, id, msg));
 
 function muteQuotaNotification(registry: ControlRegistry, id: string, msg: HiveMessage): boolean {
-  return registry.quotaExhausted.has(id)
+  // Direct mail must reach disk even while automatic PTY delivery is paused.
+  return msg.to === 'broadcast' && registry.quotaExhausted.has(id)
     && (['scheduler', 'heartbeat', 'system', 'floor-control'].includes(msg.from)
       || msg.act === 'inform' || /\bstand[ -]?up\b/i.test(msg.subject + ' ' + msg.body));
 }
@@ -443,7 +449,10 @@ const hookServer = new HookServer(
   control,
   breaker,
   standingGoalFromRoster,
-  (agentId, event, message) => workerWake.noteHook(agentId, event, message)
+  (agentId, event, message) => {
+    acknowledgeCodexMail(primaryWebContents()?.id ?? 0, agentId, event);
+    workerWake.noteHook(agentId, event, message);
+  }
 );
 // HEAVY-JOB-SERIALIZE: the machine's heavy-job slots (Settings "Heavy jobs at once", read live).
 // PreToolUse takes or denies a slot; a background job's slot is freed by a hidden process check
@@ -620,7 +629,10 @@ function createSecondaryFloorRuntime(
     floorControl,
     floorBreaker,
     standingGoal,
-    (id, event, message) => secondaryWatchdog(wc).noteHook(id, event, message)
+    (id, event, message) => {
+      acknowledgeCodexMail(wc.id, id, event);
+      secondaryWatchdog(wc).noteHook(id, event, message);
+    }
   );
   floorHookServer.setHeavyLock(heavyLock);
 
@@ -1066,6 +1078,7 @@ function teardownPty(id: string, opts?: { preserveWorktree?: boolean }, owner?: 
   const agentId = activePtyToAgent.get(id);
   if (agentId) {
     lastRendererPtyWriteAt.delete((owner?.id ?? fl?.wcId ?? 0) + ':' + id);
+    pendingCodexMail.delete((owner?.id ?? fl?.wcId ?? 0) + ':' + agentId);
     quotaOutputTail.delete((fl?.wcId ?? 0) + ':' + agentId);
     if (fl && !fl.isPrimary) secondaryWatchdog(fl.webContents).forget(agentId, id);
     activePtyToAgent.delete(id);
@@ -3789,6 +3802,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // Protocol seed that must be TYPED into a bare TUI after boot (Crush —
   // seedDelivery:'type-into-tui') rather than passed on argv. Surfaced in the spawn
   // result so the renderer types it through the per-pty write-chain. (ondev-b)
+  let codexHiveArgs: string[] = [];
   let seedPrompt: string | undefined;
   // Cross-floor shared memory: this floor's wing + the env/prompt that expose it.
   // Provisioned best-effort; the building layer must never block a spawn.
@@ -3831,7 +3845,9 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           buildingMemoryLine: buildingLine
         }
       );
-      opts.args = [...(opts.args ?? []), ...inj.args];
+      // Delay generated Codex flags until we know whether this is a resume.
+      if (provider === 'codex') codexHiveArgs = inj.args;
+      else opts.args = [...(opts.args ?? []), ...inj.args];
       seedPrompt = inj.seedPrompt;
       // A degraded spawn (proxy bridge never bound) is told to the user the same
       // way breaker escalations are: a native toast, gated on the notifications
@@ -4000,6 +4016,19 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       }
     }
   }
+  if (codexHiveArgs.length) {
+    // Resume cannot confirm --add-dir. Supply the same hive-owned roots as
+    // workspace-write configuration, leaving user-provided CLI flags alone.
+    const flags: string[] = [];
+    const roots: string[] = [];
+    for (let i = 0; i < codexHiveArgs.length; i++) {
+      if (didResume && codexHiveArgs[i] === '--add-dir' && i + 1 < codexHiveArgs.length) {
+        roots.push(codexHiveArgs[++i]);
+      } else flags.push(codexHiveArgs[i]);
+    }
+    if (roots.length) flags.push('-c', 'sandbox_workspace_write.writable_roots=' + JSON.stringify(roots));
+    opts.args = [...(opts.args ?? []), ...flags];
+  }
   if (opts.requireResume === true && !didResume) {
     return {
       ok: false,
@@ -4126,10 +4155,27 @@ async function submitTerminal(owner: Electron.WebContents, id: string, value: st
       await wait(100);
     }
     if (!allowed() || !validate()) return { ok: false, error: 'Terminal no longer available for submission' };
-    const payload = value.includes('\n') ? '\x1b[200~' + value + '\x1b[201~' : value;
+    const codexNudge = provider === 'codex' && value.split('\n').some(isInboxNudge);
+    const floor = floorForWebContents(owner);
+    const agent = codexNudge ? (floor?.ptyToAgent ?? ptyToAgent).get(id) : undefined;
+    const mailKey = owner.id + ':' + agent;
+    const mail = agent ? (floor?.hive ?? hive).inbox(agent).map(m => m.id) : [];
+    if (agent && (!mail.length || pendingCodexMail.get(mailKey)?.some(mid => mail.includes(mid)))) {
+      return { ok: true };
+    }
+    const payload = codexNudge || value.includes('\n') ? '\x1b[200~' + value + '\x1b[201~' : value;
     const wrote = ptyManager.write(id, payload, owner);
     if (!wrote.ok) return wrote;
+    if (agent) pendingCodexMail.set(mailKey, mail);
     await wait(provider === 'codex' ? 450 : 140);
+    // ConPTY can still be draining a long paste when the fixed timer fires.
+    // Wait for the composer to settle, bounded so animated prompts cannot stall us.
+    if (codexNudge) {
+      const deadline = Date.now() + 1500;
+      while (allowed() && Date.now() < deadline && Date.now() - (getPty()?.lastOutputAt ?? 0) < 200) {
+        await wait(50);
+      }
+    }
     if (!allowed()) return { ok: false, error: 'Terminal changed before submission' };
     const result = ptyManager.write(id, '\r', owner);
     // Codex can accept a paste while it is still busy, leaving the text in its
