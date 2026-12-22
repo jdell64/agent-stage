@@ -3,3 +3,5 @@
 - **Fonts ship inside the app.** No Google Fonts fetch on launch.
 - **Hardened how engine commands launch.**
 - **Settings has one Save button.** Connections get their own tab.
+- **Codex inbox wakes retry when a previous wake is stranded in the prompt.**
+- **Codex submissions no longer use a timed second Enter.**

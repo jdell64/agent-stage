@@ -4132,10 +4132,10 @@ async function submitTerminal(owner: Electron.WebContents, id: string, value: st
     await wait(provider === 'codex' ? 450 : 140);
     if (!allowed()) return { ok: false, error: 'Terminal changed before submission' };
     const result = ptyManager.write(id, '\r', owner);
-    if (result.ok && provider === 'codex') {
-      await wait(200);
-      if (allowed()) ptyManager.write(id, '\r', owner);
-    }
+    // Codex can accept a paste while it is still busy, leaving the text in its
+    // prompt after the turn ends. A second Enter at a fixed delay races the
+    // turn, and can instead submit the prompt during an active run. Submit once
+    // and leave unconfirmed input visible for the guarded recovery path.
     if (result.ok) await wait(settleMs);
     return result;
   });

@@ -475,6 +475,19 @@ export function isTerminalAutomationSafe(ptyId: string, now = Date.now()): boole
   return canAutomateTerminal(automationStateOf(entry, now), now);
 }
 
+/** Recover a wake left in Codex's prompt after its turn ended. Only clears a
+ * line that exactly matches the Agent Stage wake text; every other draft stays
+ * owned by the user. */
+export function recoverStrandedInboxWake(ptyId: string, expected: string): boolean {
+  const entry = pool.get(ptyId);
+  if (!entry || entry.exited || entry.lineBuf.trim() !== expected.trim()) return false;
+  entry.lineBuf = '';
+  entry.inputDirty = false;
+  entry.inputDirtyAt = 0;
+  entry.term.paste('\x15');
+  return true;
+}
+
 /** Characters a TUI paints around its input line that are not the user's text:
  *  the box the prompt sits in and the prompt marker itself. */
 const PROMPT_CHROME = /[─-╿\s>❯$#|]/g;

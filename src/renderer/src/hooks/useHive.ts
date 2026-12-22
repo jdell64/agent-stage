@@ -21,7 +21,7 @@ import { bridgeOf, providerPreset } from '../../../shared/agentProvider';
 import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
 import { inboxNudgeText, isInboxNudge } from '../../../shared/hiveNudge';
 import { resolveOrchestratorName, setThemeOrchestratorName } from '../../../shared/orchestratorIdentity';
-import { acquireTerminal, resetTerminal, isTerminalAutomationSafe } from '@/components/terminalPool';
+import { acquireTerminal, resetTerminal, isTerminalAutomationSafe, recoverStrandedInboxWake } from '@/components/terminalPool';
 import { canDeliverToAgent, deliverWithAcknowledgement, checkPrecondition } from './queueDelivery';
 import { pickSpawnCharacter, restorePersistedCharacter, spawnDisplayName } from '@/scene/office/spawnCharacter';
 import { getTheme } from '@/scene/office/themeRegistry';
@@ -843,6 +843,13 @@ export function useHive(config: HarnessConfig | null, sleepState?: 'settling' | 
         ? queue.find((entry) => entry.precondition === 'inbox-nonempty' || entry.floorControl)
         : queue[0];
       if (!next || !target?.ptyId) return { sent: false };
+      const provider = inferAgentProvider(target.command, target.provider);
+      if (provider === 'codex' && isInboxNudge(next.instruction ?? next.text)) {
+        const expected = next.instruction ?? next.text;
+        if (recoverStrandedInboxWake(target.ptyId, expected)) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
       if (floorSleepState.current === 'sleeping') return { sent: false };
       const now = Date.now();
       // Idle, or breaker-pinned with a terminal that has genuinely gone quiet.
@@ -890,7 +897,7 @@ export function useHive(config: HarnessConfig | null, sleepState?: 'settling' | 
               target,
               wrap ? wrap(next) : (next.instruction ?? next.text)
             ),
-            inferAgentProvider(target.command, target.provider)
+            provider
           ),
           () => {
             removeQueuedMessage(srcId, next.id);
