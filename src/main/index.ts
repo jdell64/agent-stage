@@ -67,6 +67,7 @@ import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
 import { RosterStore } from './roster';
+import { requireMappedFloor } from './floorRouting';
 import { buildWorkerLaunch } from './workerLaunch';
 import { applyResumeToArgs, resolveSpawnCommandAndFlags, tokenizeCommand } from '../shared/commandLine';
 import { ControlRegistry } from './control';
@@ -739,6 +740,11 @@ function floorForWebContents(wc?: Electron.WebContents | null): FloorRuntime | n
     if (rt.isPrimary) return rt;
   }
   return floorsByWcId.values().next().value ?? null;
+}
+
+/** Mutations must never be routed to a different floor after a renderer closes. */
+function floorForMutation(wc: Electron.WebContents): FloorRuntime {
+  return requireMappedFloor(floorsByWcId, wc.id);
 }
 
 function ownerWindowForContents(wc: Electron.WebContents): BrowserWindow | null {
@@ -3620,6 +3626,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   }
   // Record the spawning window as the PTY's owner so its output routes ONLY back
   // to that floor, then run the shared spawn core.
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   return spawnAgentCore(opts, owner);
 });
@@ -4130,6 +4137,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
 }
 ipcMain.handle('pty:write', (evt, id: string, data: string) => {
   if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   const floor = floorForWebContents(owner);
   if (floor && floorSleepState(floor) === 'sleeping') return { ok: false, error: 'Floor is sleeping' };
@@ -4192,16 +4200,19 @@ async function submitTerminal(owner: Electron.WebContents, id: string, value: st
 
 ipcMain.handle('pty:submit', (evt, id: string, value: string, provider: AgentProvider, settle: number) => {
   if (typeof id !== 'string' || typeof value !== 'string') return { ok: false, error: 'Invalid terminal submission' };
+  floorForMutation(evt.sender);
   lastRendererPtyWriteAt.set(evt.sender.id + ':' + id, Date.now());
   return submitTerminal(evt.sender, id, value, provider, settle === 1500 ? 1500 : 250);
 });
 ipcMain.handle('pty:resize', (evt, id: string, cols: number, rows: number) => {
   if (typeof id !== 'string' || typeof cols !== 'number' || typeof rows !== 'number') return { ok: false, error: 'invalid args' };
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   return ptyManager.resize(id, cols, rows, owner);
 });
 ipcMain.handle('pty:redraw', (evt, id: string) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   return ptyManager.redraw(id, owner);
 });
@@ -4211,6 +4222,7 @@ ipcMain.handle('pty:kill', (evt, id: string, opts?: { preserveWorktree?: boolean
   // remove its isolated worktree unless restarting in place, drop the maps).
   // teardownPty is idempotent, so node-pty firing onExit once the child actually
   // dies is a harmless no-op.
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   const res = ptyManager.kill(id, owner);
   teardownPty(id, opts, owner);
@@ -4423,7 +4435,7 @@ ipcMain.handle('config:changeHome', async (evt, payload: unknown) => {
   // and the app would relaunch against a real directory named "~". Same
   // defence-in-depth-at-the-consumer rule as expandTilde's own doc.
   const newHome = resolve(expandTilde(p.newHome));
-  const callerFloor = floorForWebContents(evt.sender);
+  const callerFloor = floorForMutation(evt.sender);
   const oldRaw = callerFloor
     ? (callerFloor.isPrimary ? (readConfig().harnessHome ?? callerFloor.home) : callerFloor.home)
     : readConfig().harnessHome;
@@ -4775,8 +4787,8 @@ ipcMain.handle('roster:read', (evt) => {
   return (fl?.roster ?? roster).read();
 });
 ipcMain.handle('roster:write', (evt, snap: unknown) => {
-  const fl = floorForWebContents(evt.sender);
-  const res = (fl?.roster ?? roster).write(snap);
+  const fl = floorForMutation(evt.sender);
+  const res = fl.roster.write(snap);
   broadcastFloorsChanged();
   return res;
 });
@@ -4790,14 +4802,14 @@ ipcMain.handle('hive:renameAgent', (evt, id: unknown, name: unknown) => {
   if (typeof id !== 'string' || typeof name !== 'string') {
     return { ok: false, error: 'Invalid rename request' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   return (fl?.hive ?? hive).renameAgent(id, name);
 });
 ipcMain.handle('hive:setAgentHold', (evt, id: unknown, hold: unknown) => {
   if (typeof id !== 'string' || typeof hold !== 'boolean') {
     return { ok: false, error: 'Invalid hold request' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   return (fl?.hive ?? hive).setAgentHold(id, hold);
 });
 ipcMain.handle('hive:promoteOrchestrator', (evt, newAgentId: unknown, opts: unknown) => {
@@ -4807,7 +4819,7 @@ ipcMain.handle('hive:promoteOrchestrator', (evt, newAgentId: unknown, opts: unkn
   const parsedOpts = opts && typeof opts === 'object'
     ? (opts as { holdOutgoing?: boolean; migrateInbox?: boolean })
     : undefined;
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   const res = activeHive.promoteOrchestrator(newAgentId, parsedOpts);
   if (res.ok) {
@@ -4850,7 +4862,7 @@ ipcMain.handle('hive:messages', (evt, opts: unknown) => {
   return (fl?.hive ?? hive).voiceMessages(opts && typeof opts === 'object' ? (opts as Parameters<typeof hive.voiceMessages>[0]) : {});
 });
 ipcMain.handle('hive:send', (evt, partial: Partial<HiveMessage>, from: unknown) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   const sender = typeof from === 'string' ? from : 'system';
@@ -4862,7 +4874,7 @@ ipcMain.handle('hive:addTask', (evt, task: unknown) => {
     || typeof (task as { id?: unknown }).id !== 'string') {
     return { ok: false, error: 'invalid task' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return { ok: activeHive.addTask(task as HiveTask) };
@@ -4871,21 +4883,21 @@ ipcMain.handle('hive:patchTask', (evt, id: unknown, patch: unknown) => {
   if (typeof id !== 'string' || !id || !patch || typeof patch !== 'object' || Array.isArray(patch)) {
     return { ok: false, error: 'invalid task patch' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return { ok: activeHive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>) };
 });
 ipcMain.handle('hive:deleteTask', (evt, id: unknown) => {
   if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid task id' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return { ok: activeHive.deleteTask(id) };
 });
 ipcMain.handle('hive:setArchived', (evt, id: unknown, archived: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   activeHive.setArchived(id, archived === true);
@@ -4898,7 +4910,7 @@ ipcMain.handle('hive:setArchived', (evt, id: unknown, archived: unknown) => {
 ipcMain.handle('hive:patchAgentRole', (evt, id: unknown, role: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   if (typeof role !== 'string') return { ok: false, error: 'invalid role' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return activeHive.patchAgentRole(id, role);
@@ -4906,7 +4918,7 @@ ipcMain.handle('hive:patchAgentRole', (evt, id: unknown, role: unknown) => {
 ipcMain.handle('hive:patchAgentCommand', (evt, id: unknown, command: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   if (typeof command !== 'string') return { ok: false, error: 'invalid command' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return activeHive.patchAgentCommand(id, command);
@@ -5059,14 +5071,14 @@ ipcMain.handle('hive:memoryWakeUp', (evt, wing: unknown) => {
   return (fl?.memory ?? memory).wakeUp(typeof wing === 'string' ? wing : undefined);
 });
 ipcMain.handle('hive:mineNow', (evt) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   (fl?.memory ?? memory).mineNow();
   return { ok: true };
 });
 // Condense memory.md on demand: an explicit id condenses that one agent (skips
 // the size trigger — a "condense now" button); no id runs a full threshold scan.
 ipcMain.handle('memory:reflectNow', (evt, id: unknown) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   return (fl?.reflector ?? reflector).reflectNow(typeof id === 'string' && id ? id : undefined);
 });
 
@@ -5424,7 +5436,7 @@ ipcMain.handle('floors:rename', (_evt, floorNumber: unknown, name: unknown) => {
 
 /** The starting squad for a freshly created floor: handed over ONCE, then forgotten. */
 ipcMain.handle('floors:takeSquad', (evt) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   if (!fl) return null;
   return takePendingFloorSquad(fl, floorHome(fl));
 });
@@ -5469,7 +5481,7 @@ ipcMain.handle('floors:close', (_evt, floorNumber: unknown) => {
 });
 
 ipcMain.handle('floors:reportAgents', (evt, rawAgents: unknown) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   if (!fl) return { ok: false };
   if (Array.isArray(rawAgents)) {
     fl.reportedAgents = rawAgents
@@ -5488,7 +5500,7 @@ ipcMain.handle('floors:reportAgents', (evt, rawAgents: unknown) => {
 });
 
 ipcMain.handle('floors:stopAll', (evt) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const owner = evt.sender;
   if (!owner) return { ok: false, stopped: 0 };
   const owned = ptyManager.list(owner);
@@ -5694,18 +5706,18 @@ ipcMain.handle('control:setBreakerState', (evt, state: unknown) => {
 // All return the agent's fresh control snapshot so the UI can reflect state.
 ipcMain.handle('control:pause', (evt, agentId: unknown, on: unknown) => {
   if (typeof agentId !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.pause(agentId, on === true);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:autoDelivery', (evt, agentId: unknown, paused: unknown) => {
   if (typeof agentId !== 'string') return null;
   const on = paused === true;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.pauseAutoDelivery(agentId, on);
   if (!on) {
     activeControl.quotaExhausted.delete(agentId);
-    const floor = floorForWebContents(evt.sender);
+    const floor = floorForMutation(evt.sender);
     quotaOutputTail.delete((floor?.wcId ?? 0) + ':' + agentId);
     if (!floor || floor.isPrimary) quotaWake.clear(agentId);
   }
@@ -5716,25 +5728,25 @@ ipcMain.handle('control:autoDelivery', (evt, agentId: unknown, paused: unknown) 
 });
 ipcMain.handle('control:resume', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.resume(agentId);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:gateTool', (evt, agentId: unknown, tool: unknown, on: unknown) => {
   if (typeof agentId !== 'string' || typeof tool !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.gateTool(agentId, tool, on === true);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:steer', (evt, agentId: unknown, text: unknown) => {
   if (typeof agentId !== 'string' || typeof text !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.steer(agentId, text);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:halt', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.halt(agentId);
   return activeControl.snapshot(agentId);
 });
@@ -5772,7 +5784,7 @@ function executeAgentInterrupt(
 
 ipcMain.handle('control:interrupt', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string' || !agentId.trim()) return { ok: false, error: 'invalid agent id' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   const map = fl?.ptyToAgent ?? ptyToAgent;
   const owner = fl?.win?.webContents ?? BrowserWindow.fromWebContents(evt.sender)?.webContents ?? null;
@@ -5827,6 +5839,7 @@ function writeFloorContextTrigger(cfg: ContextTriggerConfig, sender?: Electron.W
 
 ipcMain.handle('missions:list', (evt) => readFloorMissions(evt.sender));
 ipcMain.handle('missions:save', (evt, missions) => {
+  floorForMutation(evt.sender);
   // lastFiredAt is scheduler-owned. The renderer loads missions once and later
   // sends back a STALE array, so a wholesale write would clobber every
   // lastFiredAt the scheduler has stamped since. Merge by id and keep the newer
@@ -5988,6 +6001,7 @@ ipcMain.handle('slack:setConfig', (_evt, patch: unknown) => {
 // ─── IPC: Triggers — context (auto-compact / auto-clear) ────────────────────
 ipcMain.handle('triggers:getContext', (evt) => readFloorContextTrigger(evt.sender));
 ipcMain.handle('triggers:setContext', (evt, arg: unknown) => {
+  floorForMutation(evt.sender);
   const current = readFloorContextTrigger(evt.sender);
   const p = (arg ?? {}) as Partial<ContextTriggerConfig>;
   const next: ContextTriggerConfig = {
