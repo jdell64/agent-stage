@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('./load-ts.cjs');
 
-const { RosterStore, rosterPath, rosterBackupDir } = loadTs('src/main/roster.ts');
+const { RosterStore, rosterForFloorSender, rosterPath, rosterBackupDir } = loadTs('src/main/roster.ts');
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'md-roster-'));
@@ -48,6 +48,29 @@ test('a roster round-trips through the file', () => {
   assert.equal(back.agents.length, 1);
   assert.equal(back.agents[0].note, 'beets');
   assert.equal(back.version, 1);
+});
+
+test('two floor stores keep concurrent saves isolated and reject another floor agents', () => {
+  const gamesHome = path.join(tmpHome(), 'games');
+  const belovedHome = path.join(tmpHome(), 'beloved');
+  fs.mkdirSync(gamesHome, { recursive: true });
+  fs.mkdirSync(belovedHome, { recursive: true });
+  const homes = [gamesHome, belovedHome];
+  const games = new RosterStore(() => gamesHome, () => homes);
+  const beloved = new RosterStore(() => belovedHome, () => homes);
+  const floors = new Map([[1, { roster: games }], [2, { roster: beloved }]]);
+
+  assert.equal(rosterForFloorSender(floors, 1).write(snapshot([{ id: 'games-agent', cwd: path.join(gamesHome, 'repo') }])).ok, true);
+  assert.equal(rosterForFloorSender(floors, 2).write(snapshot([{ id: 'beloved-agent', cwd: path.join(belovedHome, 'repo') }])).ok, true);
+  assert.equal(rosterForFloorSender(floors, 99), null, 'an unknown renderer has no fallback roster');
+
+  const rejected = games.write(snapshot([
+    { id: 'games-agent', cwd: path.join(gamesHome, 'repo') },
+    { id: 'beloved-agent', cwd: path.join(belovedHome, 'repo') }
+  ]));
+  assert.deepEqual(rejected, { ok: false, skipped: 'foreign-floor-agent' });
+  assert.deepEqual(games.read().agents.map((agent) => agent.id), ['games-agent']);
+  assert.deepEqual(beloved.read().agents.map((agent) => agent.id), ['beloved-agent']);
 });
 
 test('an empty first write cannot wipe a roster that is already on disk', () => {
