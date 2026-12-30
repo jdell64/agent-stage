@@ -3971,6 +3971,29 @@ const GENERATED_HIVE_DOCS = [
 // A minimal pipe: read the hook payload on stdin, tag it with this agent's id,
 // forward it to the hive's UDS, and relay the response back to `claude`. All the
 // real logic lives in the main process (HookServer). Never blocks a stop on error.
+// Embedded in Node shims. Preserve normal frames and avoid sending large
+// tool results to the socket. Keep command metadata for heavy-job tracking.
+const HOOK_FRAME = `(function (p) {
+  const raw = JSON.stringify(p);
+  if (raw.length * 3 <= 256 * 1024 || Buffer.byteLength(raw) <= 256 * 1024) return raw;
+  const frame = {};
+  for (const key of ['hook_event_name', 'agent_id', 'session_id', 'transcript_path', 'context_window',
+    'cwd', 'tool_name', 'tool_use_id', 'tool_input', 'stop_hook_active', 'source', 'notification_type',
+    'message', 'model', 'input', 'output', 'cache_read', 'cache_creation']) frame[key] = p[key];
+  const compact = JSON.stringify(frame);
+  if (Buffer.byteLength(compact) <= 256 * 1024) return compact;
+  const input = p.tool_input || {};
+  const command = typeof input === 'string' ? input : input.command || input.cmd || input.script;
+  frame.tool_input = { command: Array.isArray(command) ? command.join(' ') : command,
+    run_in_background: input.run_in_background === true };
+  frame.model = typeof p.model === 'string' ? p.model : (p.model || {}).id;
+  const cw = p.context_window || {};
+  frame.context_window = { total_input_tokens: cw.total_input_tokens, context_window_size: cw.context_window_size };
+  return JSON.stringify(frame, function (_, v) {
+    return typeof v === 'string' ? v.slice(0, 1600) : v;
+  });
+})(payload)`;
+
 const HOOK_SHIM = `#!/usr/bin/env node
 'use strict';
 const net = require('net');
@@ -4002,7 +4025,7 @@ process.stdin.on('end', () => {
     }
     if (sock) {
       try {
-        const c = net.createConnection(sock, () => { c.end(JSON.stringify(payload) + '\\n'); });
+        const c = net.createConnection(sock, () => { c.end(${HOOK_FRAME} + '\\n'); });
         c.on('error', () => {});
         c.on('close', () => process.exit(0));
       } catch (_) { process.exit(0); }
@@ -4015,7 +4038,7 @@ process.stdin.on('end', () => {
   if (!sock) { process.exit(0); }
   let resp = '';
   const done = (code) => { if (resp) process.stdout.write(resp); process.exit(code); };
-  const c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
+  const c = net.createConnection(sock, () => c.write(${HOOK_FRAME} + '\\n'));
   c.setEncoding('utf8');
   c.on('data', (d) => { resp += d; });
   c.on('end', () => done(0));
@@ -4078,7 +4101,7 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   try {
-    const c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
+    const c = net.createConnection(sock, () => c.write(${HOOK_FRAME} + '\\n'));
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', done);
@@ -4105,7 +4128,7 @@ function post(payload) {
   try {
     if (!SOCK) return;
     payload.agent_id = payload.agent_id || AGENT;
-    var c = net.createConnection(SOCK, function () { try { c.end(JSON.stringify(payload) + '\\n'); } catch (e) {} });
+    var c = net.createConnection(SOCK, function () { try { c.end(${HOOK_FRAME} + '\\n'); } catch (e) {} });
     c.on('error', function () {});
   } catch (e) {}
 }
@@ -4162,7 +4185,7 @@ function post(payload) {
   try {
     if (!SOCK) return;
     payload.agent_id = payload.agent_id || AGENT;
-    const c = createConnection(SOCK, () => { try { c.end(JSON.stringify(payload) + '\\n'); } catch (e) {} });
+    const c = createConnection(SOCK, () => { try { c.end(${HOOK_FRAME} + '\\n'); } catch (e) {} });
     c.on('error', () => {});
   } catch (e) {}
 }
@@ -4221,7 +4244,7 @@ function ctxSize(model) {
 function emit(payload) {
   if (!SOCK) return;
   try {
-    const c = net.createConnection(SOCK, function () { c.end(JSON.stringify(payload) + '\\n'); });
+    const c = net.createConnection(SOCK, function () { c.end(${HOOK_FRAME} + '\\n'); });
     c.on('error', function () {});
   } catch (e) {}
 }
@@ -4451,7 +4474,7 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   try {
-    const c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
+    const c = net.createConnection(sock, () => c.write(${HOOK_FRAME} + '\\n'));
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', done);
@@ -4525,7 +4548,7 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   try {
-    const c = net.createConnection(sock, () => c.write(JSON.stringify(payload) + '\\n'));
+    const c = net.createConnection(sock, () => c.write(${HOOK_FRAME} + '\\n'));
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', done);

@@ -515,6 +515,10 @@ export interface AgentControlSnapshot {
   paused: boolean;
   halted: boolean;
   autoDeliveryPaused: boolean;
+  /** This agent is held by a detected provider usage limit. */
+  quotaLimited?: boolean;
+  /** Provider reset time, if a fresh usage snapshot supplied one. */
+  quotaResetAt?: number | null;
   gatedTools: string[];
   pendingSteers: number;
 }

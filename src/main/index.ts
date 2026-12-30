@@ -67,12 +67,13 @@ import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
 import { RosterStore } from './roster';
+import { requireMappedFloor } from './floorRouting';
 import { buildWorkerLaunch } from './workerLaunch';
 import { applyResumeToArgs, resolveSpawnCommandAndFlags, tokenizeCommand } from '../shared/commandLine';
 import { ControlRegistry } from './control';
 import { WorkerWakeWatchdog, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
-import { QuotaWakeScheduler, QUOTA_WAKE_IDLE_MS, markQuotaNoticeSeen, resetAtForEngine, usageEngineForProvider, type PersistedQuotaWake } from './quotaWake';
-import { inboxNudgeText } from '../shared/hiveNudge';
+import { QuotaWakeScheduler, QUOTA_WAKE_IDLE_MS, markQuotaNoticeSeen, quotaHoldReleaseAt, expiredQuotaHoldIds, isQuotaRecoveryProof, resetAtForEngine, usageEngineForProvider, type PersistedQuotaWake } from './quotaWake';
+import { inboxNudgeText, isInboxNudge } from '../shared/hiveNudge';
 import { resolveOrchestratorName, setThemeOrchestratorName, getThemeOrchestratorName } from '../shared/orchestratorIdentity';
 import { buildRemoteControlSessionName, terminalReadyToReceive } from '../shared/providerAutomation';
 import { fetchHireManifest, readHireManifestFiles } from './hire';
@@ -163,6 +164,11 @@ process.on('unhandledRejection', (reason) => {
 const ptyManager = new PtyManager();
 const interruptLastAt = new Map<string, number>();
 const INTERRUPT_DEBOUNCE_MS = 500;
+// One pasted Codex wake per agent until a turn starts or its mail clears.
+const pendingCodexMail = new Map<string, string[]>();
+function acknowledgeCodexMail(ownerId: number, agentId?: string, event?: string) {
+  if (agentId && event === 'UserPromptSubmit') pendingCodexMail.delete(ownerId + ':' + agentId);
+}
 const lastRendererPtyWriteAt = new Map<string, number>();
 
 function runCodexDaemonCommand(
@@ -384,9 +390,43 @@ const quotaResetTimers = new WeakMap<ControlRegistry, Map<string, NodeJS.Timeout
 hive.setNotificationFilter((id, msg) => muteQuotaNotification(control, id, msg));
 
 function muteQuotaNotification(registry: ControlRegistry, id: string, msg: HiveMessage): boolean {
-  return registry.quotaExhausted.has(id)
+  // Direct mail must reach disk even while automatic PTY delivery is paused.
+  return msg.to === 'broadcast' && registry.quotaExhausted.has(id)
     && (['scheduler', 'heartbeat', 'system', 'floor-control'].includes(msg.from)
       || msg.act === 'inform' || /\bstand[ -]?up\b/i.test(msg.subject + ' ' + msg.body));
+}
+
+const quotaKnownResetAt = new WeakMap<ControlRegistry, Map<string, number>>();
+const quotaPauseOwned = new WeakMap<ControlRegistry, Set<string>>();
+
+function clearQuotaHold(activeControl: ControlRegistry, agentId: string, wcId: number, isPrimary: boolean): void {
+  if (!activeControl.quotaExhausted.delete(agentId)) return;
+  quotaOutputTail.delete(wcId + ':' + agentId);
+  const timers = quotaResetTimers.get(activeControl);
+  const timer = timers?.get(agentId);
+  if (timer) clearTimeout(timer);
+  timers?.delete(agentId);
+  quotaKnownResetAt.get(activeControl)?.delete(agentId);
+  const ownedPause = quotaPauseOwned.get(activeControl)?.delete(agentId) ?? false;
+  if (isPrimary) quotaWake.clear(agentId);
+  if (ownedPause) activeControl.pauseAutoDelivery(agentId, false);
+  if (isPrimary && ownedPause) {
+    const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
+    paused.delete(agentId);
+    writeConfig({ autoDeliveryPausedAgents: [...paused].sort(), quotaWakeStates: quotaWake.snapshot() });
+  } else if (isPrimary) {
+    writeConfig({ quotaWakeStates: quotaWake.snapshot() });
+  }
+}
+
+function scheduleQuotaHoldRelease(activeControl: ControlRegistry, agentId: string, wcId: number, isPrimary: boolean, releaseAt: number): void {
+  let timers = quotaResetTimers.get(activeControl);
+  if (!timers) quotaResetTimers.set(activeControl, timers = new Map());
+  const prior = timers.get(agentId);
+  if (prior) clearTimeout(prior);
+  timers.set(agentId, setTimeout(() => {
+    clearQuotaHold(activeControl, agentId, wcId, isPrimary);
+  }, Math.max(1, Math.min(2_147_483_647, releaseAt - Date.now()))));
 }
 
 ptyManager.setOutputHandler((ptyId, data, owner) => {
@@ -395,39 +435,42 @@ ptyManager.setOutputHandler((ptyId, data, owner) => {
   const activeControl = rt?.control ?? control;
   const agentId = (rt?.ptyToAgent ?? ptyToAgent).get(ptyId);
   if (!agentId) return;
-  if (!markQuotaNoticeSeen(quotaOutputTail, (rt?.wcId ?? 0) + ':' + agentId, data) || activeControl.quotaExhausted.has(agentId)) return;
+  const wcId = rt?.wcId ?? 0;
+  if (!markQuotaNoticeSeen(quotaOutputTail, wcId + ':' + agentId, data) || activeControl.quotaExhausted.has(agentId)) return;
   const meta = activeHive.registry().agents[agentId];
   if (!meta) return;
   activeControl.quotaExhausted.add(agentId);
-  // An operator pause has no quota reset contract; never claim ownership of it.
-  if (activeControl.isAutoDeliveryPaused(agentId)) return;
-  let availability: unknown;
+
+  let resetAt: number | null = null;
   try {
     const root = activeHive.root();
-    if (!root) return;
-    availability = JSON.parse(readFileSync(join(root, 'usage-availability.json'), 'utf8'));
-  } catch { return; }
-  const fetchedAt = availability && typeof availability === 'object'
-    ? Date.parse(String((availability as Record<string, unknown>).fetchedAt ?? '')) : NaN;
-  if (!Number.isFinite(fetchedAt) || Date.now() - fetchedAt > 12 * 60 * 60_000) {
-    console.warn(`[quota-wake] ${agentId}: usage snapshot is stale; leaving delivery unchanged`);
+    const availability = root ? JSON.parse(readFileSync(join(root, 'usage-availability.json'), 'utf8')) : null;
+    const fetchedAt = availability && typeof availability === 'object'
+      ? Date.parse(String((availability as Record<string, unknown>).fetchedAt ?? '')) : NaN;
+    if (Number.isFinite(fetchedAt) && Date.now() - fetchedAt <= 12 * 60 * 60_000) {
+      const provider = inferAgentProvider(meta.command ?? '', meta.provider);
+      resetAt = resetAtForEngine(availability, usageEngineForProvider(provider));
+    }
+  } catch { /* missing snapshot: bounded fallback below */ }
+  if (resetAt) {
+    let known = quotaKnownResetAt.get(activeControl);
+    if (!known) quotaKnownResetAt.set(activeControl, known = new Map());
+    known.set(agentId, resetAt);
+  }
+
+  const isPrimary = !rt || rt.isPrimary;
+  if (!resetAt || !isPrimary || activeControl.isAutoDeliveryPaused(agentId)) {
+    scheduleQuotaHoldRelease(activeControl, agentId, wcId, isPrimary, quotaHoldReleaseAt(resetAt));
+    console.log(`[quota-wake] ${agentId}: hold clears at ${new Date(quotaHoldReleaseAt(resetAt)).toISOString()}`);
     return;
   }
+
   const provider = inferAgentProvider(meta.command ?? '', meta.provider);
-  const resetAt = resetAtForEngine(availability, usageEngineForProvider(provider));
-  if (!resetAt) return;
-  if (rt && !rt.isPrimary) {
-    let timers = quotaResetTimers.get(activeControl);
-    if (!timers) quotaResetTimers.set(activeControl, timers = new Map());
-    timers.set(agentId, setTimeout(() => {
-      timers.delete(agentId);
-      quotaOutputTail.delete(rt.wcId + ':' + agentId);
-      activeControl.quotaExhausted.delete(agentId);
-    }, Math.min(2_147_483_647, resetAt - Date.now())));
-    return;
-  }
-  const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
-  control.pauseAutoDelivery(agentId, true);
+  const ids = activeHive.inbox(agentId).map((m) => m.id).filter(Boolean);
+  activeControl.pauseAutoDelivery(agentId, true);
+  let owned = quotaPauseOwned.get(activeControl);
+  if (!owned) quotaPauseOwned.set(activeControl, owned = new Set());
+  owned.add(agentId);
   const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
   paused.add(agentId);
   quotaWake.schedule(agentId, provider, resetAt, ids);
@@ -443,7 +486,11 @@ const hookServer = new HookServer(
   control,
   breaker,
   standingGoalFromRoster,
-  (agentId, event, message) => workerWake.noteHook(agentId, event, message)
+  (agentId, event, message) => {
+    acknowledgeCodexMail(primaryWebContents()?.id ?? 0, agentId, event);
+    workerWake.noteHook(agentId, event, message);
+    if (agentId && isQuotaRecoveryProof(event)) clearQuotaHold(control, agentId, primaryWebContents()?.id ?? 0, true);
+  }
 );
 // HEAVY-JOB-SERIALIZE: the machine's heavy-job slots (Settings "Heavy jobs at once", read live).
 // PreToolUse takes or denies a slot; a background job's slot is freed by a hidden process check
@@ -620,7 +667,11 @@ function createSecondaryFloorRuntime(
     floorControl,
     floorBreaker,
     standingGoal,
-    (id, event, message) => secondaryWatchdog(wc).noteHook(id, event, message)
+    (id, event, message) => {
+      acknowledgeCodexMail(wc.id, id, event);
+      secondaryWatchdog(wc).noteHook(id, event, message);
+      if (id && isQuotaRecoveryProof(event)) clearQuotaHold(floorControl, id, wc.id, false);
+    }
   );
   floorHookServer.setHeavyLock(heavyLock);
 
@@ -727,6 +778,11 @@ function floorForWebContents(wc?: Electron.WebContents | null): FloorRuntime | n
     if (rt.isPrimary) return rt;
   }
   return floorsByWcId.values().next().value ?? null;
+}
+
+/** Mutations must never be routed to a different floor after a renderer closes. */
+function floorForMutation(wc: Electron.WebContents): FloorRuntime {
+  return requireMappedFloor(floorsByWcId, wc.id);
 }
 
 function ownerWindowForContents(wc: Electron.WebContents): BrowserWindow | null {
@@ -1066,6 +1122,7 @@ function teardownPty(id: string, opts?: { preserveWorktree?: boolean }, owner?: 
   const agentId = activePtyToAgent.get(id);
   if (agentId) {
     lastRendererPtyWriteAt.delete((owner?.id ?? fl?.wcId ?? 0) + ':' + id);
+    pendingCodexMail.delete((owner?.id ?? fl?.wcId ?? 0) + ':' + agentId);
     quotaOutputTail.delete((fl?.wcId ?? 0) + ':' + agentId);
     if (fl && !fl.isPrimary) secondaryWatchdog(fl.webContents).forget(agentId, id);
     activePtyToAgent.delete(id);
@@ -3607,6 +3664,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   }
   // Record the spawning window as the PTY's owner so its output routes ONLY back
   // to that floor, then run the shared spawn core.
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   return spawnAgentCore(opts, owner);
 });
@@ -3789,6 +3847,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // Protocol seed that must be TYPED into a bare TUI after boot (Crush —
   // seedDelivery:'type-into-tui') rather than passed on argv. Surfaced in the spawn
   // result so the renderer types it through the per-pty write-chain. (ondev-b)
+  let codexHiveArgs: string[] = [];
   let seedPrompt: string | undefined;
   // Cross-floor shared memory: this floor's wing + the env/prompt that expose it.
   // Provisioned best-effort; the building layer must never block a spawn.
@@ -3831,7 +3890,9 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           buildingMemoryLine: buildingLine
         }
       );
-      opts.args = [...(opts.args ?? []), ...inj.args];
+      // Delay generated Codex flags until we know whether this is a resume.
+      if (provider === 'codex') codexHiveArgs = inj.args;
+      else opts.args = [...(opts.args ?? []), ...inj.args];
       seedPrompt = inj.seedPrompt;
       // A degraded spawn (proxy bridge never bound) is told to the user the same
       // way breaker escalations are: a native toast, gated on the notifications
@@ -4000,6 +4061,19 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       }
     }
   }
+  if (codexHiveArgs.length) {
+    // Resume cannot confirm --add-dir. Supply the same hive-owned roots as
+    // workspace-write configuration, leaving user-provided CLI flags alone.
+    const flags: string[] = [];
+    const roots: string[] = [];
+    for (let i = 0; i < codexHiveArgs.length; i++) {
+      if (didResume && codexHiveArgs[i] === '--add-dir' && i + 1 < codexHiveArgs.length) {
+        roots.push(codexHiveArgs[++i]);
+      } else flags.push(codexHiveArgs[i]);
+    }
+    if (roots.length) flags.push('-c', 'sandbox_workspace_write.writable_roots=' + JSON.stringify(roots));
+    opts.args = [...(opts.args ?? []), ...flags];
+  }
   if (opts.requireResume === true && !didResume) {
     return {
       ok: false,
@@ -4101,6 +4175,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
 }
 ipcMain.handle('pty:write', (evt, id: string, data: string) => {
   if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   const floor = floorForWebContents(owner);
   if (floor && floorSleepState(floor) === 'sleeping') return { ok: false, error: 'Floor is sleeping' };
@@ -4126,10 +4201,27 @@ async function submitTerminal(owner: Electron.WebContents, id: string, value: st
       await wait(100);
     }
     if (!allowed() || !validate()) return { ok: false, error: 'Terminal no longer available for submission' };
-    const payload = value.includes('\n') ? '\x1b[200~' + value + '\x1b[201~' : value;
+    const codexNudge = provider === 'codex' && value.split('\n').some(isInboxNudge);
+    const floor = floorForWebContents(owner);
+    const agent = codexNudge ? (floor?.ptyToAgent ?? ptyToAgent).get(id) : undefined;
+    const mailKey = owner.id + ':' + agent;
+    const mail = agent ? (floor?.hive ?? hive).inbox(agent).map(m => m.id) : [];
+    if (agent && (!mail.length || pendingCodexMail.get(mailKey)?.some(mid => mail.includes(mid)))) {
+      return { ok: true };
+    }
+    const payload = codexNudge || value.includes('\n') ? '\x1b[200~' + value + '\x1b[201~' : value;
     const wrote = ptyManager.write(id, payload, owner);
     if (!wrote.ok) return wrote;
+    if (agent) pendingCodexMail.set(mailKey, mail);
     await wait(provider === 'codex' ? 450 : 140);
+    // ConPTY can still be draining a long paste when the fixed timer fires.
+    // Wait for the composer to settle, bounded so animated prompts cannot stall us.
+    if (codexNudge) {
+      const deadline = Date.now() + 1500;
+      while (allowed() && Date.now() < deadline && Date.now() - (getPty()?.lastOutputAt ?? 0) < 200) {
+        await wait(50);
+      }
+    }
     if (!allowed()) return { ok: false, error: 'Terminal changed before submission' };
     const result = ptyManager.write(id, '\r', owner);
     // Codex can accept a paste while it is still busy, leaving the text in its
@@ -4146,16 +4238,19 @@ async function submitTerminal(owner: Electron.WebContents, id: string, value: st
 
 ipcMain.handle('pty:submit', (evt, id: string, value: string, provider: AgentProvider, settle: number) => {
   if (typeof id !== 'string' || typeof value !== 'string') return { ok: false, error: 'Invalid terminal submission' };
+  floorForMutation(evt.sender);
   lastRendererPtyWriteAt.set(evt.sender.id + ':' + id, Date.now());
   return submitTerminal(evt.sender, id, value, provider, settle === 1500 ? 1500 : 250);
 });
 ipcMain.handle('pty:resize', (evt, id: string, cols: number, rows: number) => {
   if (typeof id !== 'string' || typeof cols !== 'number' || typeof rows !== 'number') return { ok: false, error: 'invalid args' };
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   return ptyManager.resize(id, cols, rows, owner);
 });
 ipcMain.handle('pty:redraw', (evt, id: string) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   return ptyManager.redraw(id, owner);
 });
@@ -4165,6 +4260,7 @@ ipcMain.handle('pty:kill', (evt, id: string, opts?: { preserveWorktree?: boolean
   // remove its isolated worktree unless restarting in place, drop the maps).
   // teardownPty is idempotent, so node-pty firing onExit once the child actually
   // dies is a harmless no-op.
+  floorForMutation(evt.sender);
   const owner = evt.sender;
   const res = ptyManager.kill(id, owner);
   teardownPty(id, opts, owner);
@@ -4377,7 +4473,7 @@ ipcMain.handle('config:changeHome', async (evt, payload: unknown) => {
   // and the app would relaunch against a real directory named "~". Same
   // defence-in-depth-at-the-consumer rule as expandTilde's own doc.
   const newHome = resolve(expandTilde(p.newHome));
-  const callerFloor = floorForWebContents(evt.sender);
+  const callerFloor = floorForMutation(evt.sender);
   const oldRaw = callerFloor
     ? (callerFloor.isPrimary ? (readConfig().harnessHome ?? callerFloor.home) : callerFloor.home)
     : readConfig().harnessHome;
@@ -4729,8 +4825,8 @@ ipcMain.handle('roster:read', (evt) => {
   return (fl?.roster ?? roster).read();
 });
 ipcMain.handle('roster:write', (evt, snap: unknown) => {
-  const fl = floorForWebContents(evt.sender);
-  const res = (fl?.roster ?? roster).write(snap);
+  const fl = floorForMutation(evt.sender);
+  const res = fl.roster.write(snap);
   broadcastFloorsChanged();
   return res;
 });
@@ -4744,14 +4840,14 @@ ipcMain.handle('hive:renameAgent', (evt, id: unknown, name: unknown) => {
   if (typeof id !== 'string' || typeof name !== 'string') {
     return { ok: false, error: 'Invalid rename request' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   return (fl?.hive ?? hive).renameAgent(id, name);
 });
 ipcMain.handle('hive:setAgentHold', (evt, id: unknown, hold: unknown) => {
   if (typeof id !== 'string' || typeof hold !== 'boolean') {
     return { ok: false, error: 'Invalid hold request' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   return (fl?.hive ?? hive).setAgentHold(id, hold);
 });
 ipcMain.handle('hive:promoteOrchestrator', (evt, newAgentId: unknown, opts: unknown) => {
@@ -4761,7 +4857,7 @@ ipcMain.handle('hive:promoteOrchestrator', (evt, newAgentId: unknown, opts: unkn
   const parsedOpts = opts && typeof opts === 'object'
     ? (opts as { holdOutgoing?: boolean; migrateInbox?: boolean })
     : undefined;
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   const res = activeHive.promoteOrchestrator(newAgentId, parsedOpts);
   if (res.ok) {
@@ -4804,7 +4900,7 @@ ipcMain.handle('hive:messages', (evt, opts: unknown) => {
   return (fl?.hive ?? hive).voiceMessages(opts && typeof opts === 'object' ? (opts as Parameters<typeof hive.voiceMessages>[0]) : {});
 });
 ipcMain.handle('hive:send', (evt, partial: Partial<HiveMessage>, from: unknown) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   const sender = typeof from === 'string' ? from : 'system';
@@ -4816,7 +4912,7 @@ ipcMain.handle('hive:addTask', (evt, task: unknown) => {
     || typeof (task as { id?: unknown }).id !== 'string') {
     return { ok: false, error: 'invalid task' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return { ok: activeHive.addTask(task as HiveTask) };
@@ -4825,21 +4921,21 @@ ipcMain.handle('hive:patchTask', (evt, id: unknown, patch: unknown) => {
   if (typeof id !== 'string' || !id || !patch || typeof patch !== 'object' || Array.isArray(patch)) {
     return { ok: false, error: 'invalid task patch' };
   }
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return { ok: activeHive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>) };
 });
 ipcMain.handle('hive:deleteTask', (evt, id: unknown) => {
   if (typeof id !== 'string' || !id) return { ok: false, error: 'invalid task id' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return { ok: activeHive.deleteTask(id) };
 });
 ipcMain.handle('hive:setArchived', (evt, id: unknown, archived: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   activeHive.setArchived(id, archived === true);
@@ -4852,7 +4948,7 @@ ipcMain.handle('hive:setArchived', (evt, id: unknown, archived: unknown) => {
 ipcMain.handle('hive:patchAgentRole', (evt, id: unknown, role: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   if (typeof role !== 'string') return { ok: false, error: 'invalid role' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return activeHive.patchAgentRole(id, role);
@@ -4860,7 +4956,7 @@ ipcMain.handle('hive:patchAgentRole', (evt, id: unknown, role: unknown) => {
 ipcMain.handle('hive:patchAgentCommand', (evt, id: unknown, command: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   if (typeof command !== 'string') return { ok: false, error: 'invalid command' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   if (!activeHive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   return activeHive.patchAgentCommand(id, command);
@@ -5013,14 +5109,14 @@ ipcMain.handle('hive:memoryWakeUp', (evt, wing: unknown) => {
   return (fl?.memory ?? memory).wakeUp(typeof wing === 'string' ? wing : undefined);
 });
 ipcMain.handle('hive:mineNow', (evt) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   (fl?.memory ?? memory).mineNow();
   return { ok: true };
 });
 // Condense memory.md on demand: an explicit id condenses that one agent (skips
 // the size trigger — a "condense now" button); no id runs a full threshold scan.
 ipcMain.handle('memory:reflectNow', (evt, id: unknown) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   return (fl?.reflector ?? reflector).reflectNow(typeof id === 'string' && id ? id : undefined);
 });
 
@@ -5378,7 +5474,7 @@ ipcMain.handle('floors:rename', (_evt, floorNumber: unknown, name: unknown) => {
 
 /** The starting squad for a freshly created floor: handed over ONCE, then forgotten. */
 ipcMain.handle('floors:takeSquad', (evt) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   if (!fl) return null;
   return takePendingFloorSquad(fl, floorHome(fl));
 });
@@ -5423,7 +5519,7 @@ ipcMain.handle('floors:close', (_evt, floorNumber: unknown) => {
 });
 
 ipcMain.handle('floors:reportAgents', (evt, rawAgents: unknown) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   if (!fl) return { ok: false };
   if (Array.isArray(rawAgents)) {
     fl.reportedAgents = rawAgents
@@ -5442,7 +5538,7 @@ ipcMain.handle('floors:reportAgents', (evt, rawAgents: unknown) => {
 });
 
 ipcMain.handle('floors:stopAll', (evt) => {
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const owner = evt.sender;
   if (!owner) return { ok: false, stopped: 0 };
   const owned = ptyManager.list(owner);
@@ -5648,20 +5744,26 @@ ipcMain.handle('control:setBreakerState', (evt, state: unknown) => {
 // All return the agent's fresh control snapshot so the UI can reflect state.
 ipcMain.handle('control:pause', (evt, agentId: unknown, on: unknown) => {
   if (typeof agentId !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.pause(agentId, on === true);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:autoDelivery', (evt, agentId: unknown, paused: unknown) => {
   if (typeof agentId !== 'string') return null;
   const on = paused === true;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.pauseAutoDelivery(agentId, on);
-  if (!on) {
-    activeControl.quotaExhausted.delete(agentId);
-    const floor = floorForWebContents(evt.sender);
-    quotaOutputTail.delete((floor?.wcId ?? 0) + ':' + agentId);
+  if (on && activeControl.quotaExhausted.has(agentId)) {
+    // An explicit operator pause takes ownership; quota recovery must not lift it.
+    quotaPauseOwned.get(activeControl)?.delete(agentId);
+    const floor = floorForMutation(evt.sender);
     if (!floor || floor.isPrimary) quotaWake.clear(agentId);
+    const resetAt = quotaKnownResetAt.get(activeControl)?.get(agentId) ?? null;
+    scheduleQuotaHoldRelease(activeControl, agentId, floor?.wcId ?? 0, !floor || floor.isPrimary, quotaHoldReleaseAt(resetAt));
+  }
+  if (!on) {
+    const floor = floorForMutation(evt.sender);
+    clearQuotaHold(activeControl, agentId, floor?.wcId ?? 0, !floor || floor.isPrimary);
   }
   const current = new Set(readConfig().autoDeliveryPausedAgents ?? []);
   if (on) current.add(agentId); else current.delete(agentId);
@@ -5670,25 +5772,25 @@ ipcMain.handle('control:autoDelivery', (evt, agentId: unknown, paused: unknown) 
 });
 ipcMain.handle('control:resume', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.resume(agentId);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:gateTool', (evt, agentId: unknown, tool: unknown, on: unknown) => {
   if (typeof agentId !== 'string' || typeof tool !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.gateTool(agentId, tool, on === true);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:steer', (evt, agentId: unknown, text: unknown) => {
   if (typeof agentId !== 'string' || typeof text !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.steer(agentId, text);
   return activeControl.snapshot(agentId);
 });
 ipcMain.handle('control:halt', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
-  const activeControl = floorForWebContents(evt.sender)?.control ?? control;
+  const activeControl = floorForMutation(evt.sender).control;
   activeControl.halt(agentId);
   return activeControl.snapshot(agentId);
 });
@@ -5726,7 +5828,7 @@ function executeAgentInterrupt(
 
 ipcMain.handle('control:interrupt', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string' || !agentId.trim()) return { ok: false, error: 'invalid agent id' };
-  const fl = floorForWebContents(evt.sender);
+  const fl = floorForMutation(evt.sender);
   const activeHive = fl?.hive ?? hive;
   const map = fl?.ptyToAgent ?? ptyToAgent;
   const owner = fl?.win?.webContents ?? BrowserWindow.fromWebContents(evt.sender)?.webContents ?? null;
@@ -5736,7 +5838,11 @@ ipcMain.handle('control:snapshot', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
   const activeControl = floorForWebContents(evt.sender)?.control ?? control;
   const snapshot = activeControl.snapshot(agentId);
-  return { ...snapshot, autoDeliveryPaused: snapshot.autoDeliveryPaused || activeControl.quotaExhausted.has(agentId) };
+  const quotaLimited = activeControl.quotaExhausted.has(agentId);
+  const quotaResetAt = quotaKnownResetAt.get(activeControl)?.get(agentId)
+    ?? ((!floorForWebContents(evt.sender) || floorForWebContents(evt.sender)?.isPrimary) ? quotaWake.get(agentId)?.resetAt : undefined);
+  return { ...snapshot, autoDeliveryPaused: snapshot.autoDeliveryPaused || quotaLimited,
+    quotaLimited, quotaResetAt: quotaLimited ? quotaResetAt ?? null : null };
 });
 
 // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
@@ -5781,6 +5887,7 @@ function writeFloorContextTrigger(cfg: ContextTriggerConfig, sender?: Electron.W
 
 ipcMain.handle('missions:list', (evt) => readFloorMissions(evt.sender));
 ipcMain.handle('missions:save', (evt, missions) => {
+  floorForMutation(evt.sender);
   // lastFiredAt is scheduler-owned. The renderer loads missions once and later
   // sends back a STALE array, so a wholesale write would clobber every
   // lastFiredAt the scheduler has stamped since. Merge by id and keep the newer
@@ -5942,6 +6049,7 @@ ipcMain.handle('slack:setConfig', (_evt, patch: unknown) => {
 // ─── IPC: Triggers — context (auto-compact / auto-clear) ────────────────────
 ipcMain.handle('triggers:getContext', (evt) => readFloorContextTrigger(evt.sender));
 ipcMain.handle('triggers:setContext', (evt, arg: unknown) => {
+  floorForMutation(evt.sender);
   const current = readFloorContextTrigger(evt.sender);
   const p = (arg ?? {}) as Partial<ContextTriggerConfig>;
   const next: ContextTriggerConfig = {
@@ -6904,9 +7012,24 @@ function bootstrapHiveServices(): void {
   }
   hiveInstanceLock = acquired.lock;
   hive.ensureHive();
-  quotaWake.restore((readConfig().quotaWakeStates ?? []) as PersistedQuotaWake[]);
+  const persistedQuotaWakes = (readConfig().quotaWakeStates ?? []) as PersistedQuotaWake[];
+  quotaWake.restore(persistedQuotaWakes);
+  const expiredQuotaIds = expiredQuotaHoldIds(persistedQuotaWakes);
+  if (expiredQuotaIds.length) {
+    const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
+    for (const id of expiredQuotaIds) {
+      paused.delete(id);
+      control.pauseAutoDelivery(id, false);
+    }
+    writeConfig({ autoDeliveryPausedAgents: [...paused].sort(), quotaWakeStates: quotaWake.snapshot() });
+  }
   for (const id of quotaWake.agentIds()) {
-    if ((quotaWake.get(id)?.resetAt ?? 0) > Date.now()) control.quotaExhausted.add(id);
+    if ((quotaWake.get(id)?.resetAt ?? 0) > Date.now()) {
+      control.quotaExhausted.add(id);
+      let owned = quotaPauseOwned.get(control);
+      if (!owned) quotaPauseOwned.set(control, owned = new Set());
+      owned.add(id);
+    }
   }
   hive.refreshGeneratedDocs();
   // Tell the hive what it is running inside, BEFORE anything spawns: the prompt
@@ -7028,8 +7151,7 @@ function runQuotaWakeBeat(): void {
     if (!ptyId) continue;
     // Lift only the quota pause, then wake the PTY once. The event clears the
     // renderer's duplicate nudge and re-arms its per-id dedup for later mail.
-    control.pauseAutoDelivery(action.agentId, false);
-    control.quotaExhausted.delete(action.agentId);
+    clearQuotaHold(control, action.agentId, primaryWebContents()?.id ?? 0, true);
     const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
     paused.delete(action.agentId);
     writeConfig({ autoDeliveryPausedAgents: [...paused].sort() });

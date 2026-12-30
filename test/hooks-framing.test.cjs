@@ -33,10 +33,12 @@ function socketPath(base) {
 async function openServer(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'md-hooks-frame-'));
   const sock = socketPath(base);
+  const legacy = socketPath(base);
   const routed = [];
   const logs = [];
   const hive = {
     sockPath: () => sock,
+    legacySockPath: () => legacy,
     appendLog: (entry) => logs.push(entry)
   };
   const server = new HookServer(hive, () => null, () => ({ notifications: false }));
@@ -49,6 +51,7 @@ async function openServer(t) {
   };
 
   server.start();
+  await server.ensureListening();
   assert.ok(server.server, 'HookServer did not create its net.Server');
   if (!server.server.listening) await once(server.server, 'listening');
 

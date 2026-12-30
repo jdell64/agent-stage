@@ -5,6 +5,7 @@ import { SpritePortrait } from './SpritePortrait';
 import { ProviderLogo } from './ProviderLogo';
 import { useStore, type Agent } from '@/store/store';
 import { useThemeCast } from '@/hooks/useThemeCast';
+import { restartAgentPty } from '@/utils/restartAgent';
 import { type AccentColorName } from '@/design/tokens';
 import {
   type AgentProvider,
@@ -51,6 +52,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
   const [goal, setGoal] = useState(agent.goal ?? '');
   const [saveError, setSaveError] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const [settingsUnlocked, setSettingsUnlocked] = useState(false);
 
   useEffect(() => {
     void window.cth.getConfig().then(setConfig).catch(() => setConfig(null));
@@ -66,7 +68,20 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
     setLaunchCommand(agent.command ?? '');
     setDescription(agent.description);
     setGoal(agent.goal ?? '');
+    setSettingsUnlocked(false);
   }, [agent.id]);
+
+  /** Locking again discards unsaved agent-setting edits, so Save never silently drops visible values. */
+  const toggleSettingsLock = () => {
+    if (settingsUnlocked) {
+      setProvider(inferAgentProvider(agent.command, agent.provider));
+      setModel(agent.model);
+      setLaunchCommand(agent.command ?? '');
+      setDescription(agent.description);
+      setGoal(agent.goal ?? '');
+    }
+    setSettingsUnlocked((value) => !value);
+  };
 
   const pickProvider = (id: AgentProvider) => {
     setProvider(id);
@@ -115,17 +130,16 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
       return;
     }
 
-    updateAgent(agent.id, {
-      character,
-      accent,
-      provider,
-      model,
-      command,
-      description: trimmedDescription,
-      goal: trimmedGoal || undefined
-    });
-    if (command?.trim()) {
-      void window.cth.hivePatchAgentCommand?.(agent.id, command.trim());
+    updateAgent(agent.id, { character, accent, ...(settingsUnlocked ? { provider, model, command, description: trimmedDescription, goal: trimmedGoal || undefined } : {}) });
+    if (settingsUnlocked && command?.trim()) await window.cth.hivePatchAgentCommand?.(agent.id, command.trim());
+    if (settingsUnlocked) {
+      // Resume the conversation only when the provider is unchanged: a session id
+      // from one CLI can't be reattached through another.
+      const restart = await restartAgentPty(
+        { ...agent, name: trimmedName, provider, model, command, description: trimmedDescription, goal: trimmedGoal || undefined },
+        { resume: sameProvider, resumeOptional: true }
+      );
+      if (!restart.ok) { setSaveError(restart.error ?? 'Agent saved, but restart failed'); setSaving(false); return; }
     }
     onClose();
   };
@@ -232,7 +246,11 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               </Row>
             </Section>
 
-            <Section label="Engine" hint="provider · model · next restart">
+            <Section label="Agent settings" hint={settingsUnlocked ? "unlocked · restarts on save" : "locked"}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <PixelButton variant="ghost" size="sm" onClick={toggleSettingsLock} disabled={saving}>{settingsUnlocked ? 'lock' : 'unlock'}</PixelButton>
+                <span style={{ fontSize: 12, color: 'var(--cth-ink-500)' }}>{settingsUnlocked ? 'Editing these restarts the agent on save.' : 'Locked. Unlock to change how this agent runs.'}</span>
+              </div>
               <Row label="Provider">
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {AGENT_PROVIDER_PRESETS.map((p) => {
@@ -241,6 +259,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
                       <button
                         key={p.id}
                         type="button"
+                        disabled={!settingsUnlocked || saving}
                         onClick={() => pickProvider(p.id)}
                         title={p.label}
                         style={{
@@ -276,6 +295,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
                         <button
                           key={m.label}
                           type="button"
+                          disabled={!settingsUnlocked || saving}
                           onClick={() => setModel(m.id)}
                           title={m.id ?? 'CLI default model'}
                           style={{
@@ -299,6 +319,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               <Row label="Launch command">
                 <textarea
                   value={launchCommand}
+                  disabled={!settingsUnlocked || saving}
                   onChange={(e) => setLaunchCommand(e.target.value)}
                   placeholder="codex -a never -s workspace-write"
                   rows={2}
@@ -308,7 +329,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               </Row>
 
               <span style={{ fontSize: 12, color: 'var(--cth-ink-500)', lineHeight: '16px' }}>
-                Changes take effect only when the agent or harness restarts.{' '}
+                Unlocking and saving agent settings restarts this agent immediately.{' '}
                 <button
                   type="button"
                   onClick={() => {
@@ -330,6 +351,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               <Row label="Description">
                 <input
                   value={description}
+                  disabled={!settingsUnlocked || saving}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="what is this agent for"
                   style={inputStyle}
@@ -339,6 +361,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               <Row label="Goal (optional)">
                 <textarea
                   value={goal}
+                  disabled={!settingsUnlocked || saving}
                   onChange={(e) => setGoal(e.target.value)}
                   placeholder="long-running directive injected on every prompt"
                   rows={4}
@@ -357,7 +380,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               {saveError && <span role="alert" style={{ color: 'var(--cth-coral)', alignSelf: 'center' }}>{saveError}</span>}
               <PixelButton variant="ghost" size="md" onClick={onClose} disabled={saving}>cancel</PixelButton>
               <div style={{ flex: 1 }} />
-              <PixelButton variant="primary" size="md" onClick={() => { void save(); }} disabled={saving}>save changes</PixelButton>
+              <PixelButton variant="primary" size="md" onClick={() => { void save(); }} disabled={saving}>{settingsUnlocked ? 'save & restart agent' : 'save'}</PixelButton>
             </div>
           </div>
         </PixelPanel>
