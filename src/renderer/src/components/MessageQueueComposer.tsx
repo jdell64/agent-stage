@@ -174,10 +174,15 @@ export function MessageQueueComposer({ agent }: MessageQueueComposerProps) {
   // is in use — so the hold must be reported then, not only once the agent idles.
   const block = useTerminalBlock(agent.ptyId, queue.length > 0);
 
-  // Floor-wide auto-delivery pause (Command Center switch) also holds the queue.
-  // Without saying so — and without the per-row "send now" override — messages
-  // look permanently stuck with no explanation and no escape hatch.
-  const deliveryPaused = useDeliveryPaused(agent.id, queue.length > 0);
+  // A usage-limit hold and an operator pause both block automatic delivery for
+  // this agent. Keep their labels distinct so the queue explains the actual cause.
+  const deliveryHold = useDeliveryHold(agent.id, queue.length > 0);
+  const deliveryPaused = deliveryHold.paused;
+  const heldHint = deliveryHold.quotaLimited
+    ? deliveryHold.resetAt
+      ? t('queueComposer.heldUsageUntil', { name: agent.name, time: new Date(deliveryHold.resetAt).toLocaleString() })
+      : t('queueComposer.heldUsage', { name: agent.name })
+    : t('queueComposer.heldFloor', { name: agent.name });
 
   const statusHint = queue.length === 0
     ? null
@@ -187,10 +192,10 @@ export function MessageQueueComposer({ agent }: MessageQueueComposerProps) {
     ? t('queueComposer.heldPicker', { name: agent.name })
     : block === 'exited'
     ? t('queueComposer.heldExited', { name: agent.name })
+    : deliveryPaused && !queue[0]?.manual
+    ? heldHint
     : !idle
     ? t('queueComposer.busyQueued', { name: agent.name, count: queue.length })
-    : deliveryPaused && !queue[0]?.manual
-    ? t('queueComposer.heldFloor')
     : t('queueComposer.sendingOneByOne', { name: agent.name });
 
   return (
@@ -236,7 +241,7 @@ export function MessageQueueComposer({ agent }: MessageQueueComposerProps) {
         {statusHint && (
           <span
             title={deliveryPaused && !queue[0]?.manual
-              ? t('queueComposer.pausedTitle')
+              ? deliveryHold.quotaLimited ? heldHint : t('queueComposer.pausedTitle', { name: agent.name })
               : statusHint}
             style={{
               fontSize: 12,
@@ -434,24 +439,34 @@ function useTerminalBlock(ptyId: string | undefined, active: boolean): TerminalA
   return block === 'settling' ? null : block;
 }
 
-/** Poll the floor-wide auto-delivery pause (main-process control state) while
- * this agent has messages waiting. 2s is plenty — the pause flips on human
- * timescales, and the drain re-reads the live snapshot before every send. */
-function useDeliveryPaused(agentId: string, active: boolean): boolean {
-  const [paused, setPaused] = useState(false);
+interface DeliveryHold {
+  paused: boolean;
+  quotaLimited: boolean;
+  resetAt: number | null;
+}
+
+/** Poll this agent's delivery hold while it has messages waiting. */
+function useDeliveryHold(agentId: string, active: boolean): DeliveryHold {
+  const [hold, setHold] = useState<DeliveryHold>({ paused: false, quotaLimited: false, resetAt: null });
   useEffect(() => {
-    if (!active) { setPaused(false); return; }
+    if (!active) { setHold({ paused: false, quotaLimited: false, resetAt: null }); return; }
     let alive = true;
     const read = () => {
       window.cth.controlSnapshot(agentId)
-        .then((s) => { if (alive) setPaused(!!s?.autoDeliveryPaused); })
-        .catch(() => { /* main not ready — assume not paused */ });
+        .then((s) => {
+          if (alive) setHold({
+            paused: !!s?.autoDeliveryPaused,
+            quotaLimited: !!s?.quotaLimited,
+            resetAt: typeof s?.quotaResetAt === 'number' ? s.quotaResetAt : null
+          });
+        })
+        .catch(() => { /* main not ready — keep the last known state */ });
     };
     read();
     const iv = setInterval(read, 2000);
     return () => { alive = false; clearInterval(iv); };
   }, [agentId, active]);
-  return paused;
+  return hold;
 }
 
 /**

@@ -8,6 +8,10 @@ const {
   QUOTA_WAKE_RETRY_MS,
   clearInboxWakeDedup,
   markQuotaNoticeSeen,
+  quotaHoldReleaseAt,
+  QUOTA_HOLD_FALLBACK_MS,
+  isQuotaRecoveryProof,
+  expiredQuotaHoldIds,
   resetAtForEngine
 } = loadTs('src/main/quotaWake.ts');
 
@@ -84,8 +88,32 @@ test('quota notice detection handles split PTY output and reset snapshots', () =
   const tails = new Map();
   assert.equal(markQuotaNoticeSeen(tails, 'a', "You've hit your usage "), false);
   assert.equal(markQuotaNoticeSeen(tails, 'a', 'limit.'), true);
+  assert.equal(tails.has('a'), false);
+  assert.equal(markQuotaNoticeSeen(tails, 'a', 'normal output after recovery'), false);
   const resetAt = resetAtForEngine({ agents: { claude: { windows: {
     five_hour: { resetsAt: '2099-01-01T00:00:00Z' }
   } } } }, 'claude');
   assert.equal(resetAt, Date.parse('2099-01-01T00:00:00Z'));
+});
+
+test('missing quota reset gets a bounded fallback; known reset is preserved', () => {
+  assert.equal(quotaHoldReleaseAt(null, 1_000), 1_000 + QUOTA_HOLD_FALLBACK_MS);
+  assert.equal(quotaHoldReleaseAt(500, 1_000), 1_000 + QUOTA_HOLD_FALLBACK_MS);
+  assert.equal(quotaHoldReleaseAt(2_000, 1_000), 2_000);
+});
+
+test('only new turn or tool hooks prove quota recovery', () => {
+  for (const event of ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'SessionStart']) {
+    assert.equal(isQuotaRecoveryProof(event), true);
+  }
+  for (const event of ['Stop', 'Notification', 'SessionEnd']) {
+    assert.equal(isQuotaRecoveryProof(event), false);
+  }
+});
+
+test('restart identifies only expired persisted quota holds', () => {
+  assert.deepEqual(expiredQuotaHoldIds([
+    { agentId: 'expired', resetAt: 900 },
+    { agentId: 'future', resetAt: 1_100 }
+  ], 1_000), ['expired']);
 });

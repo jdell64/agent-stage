@@ -24,6 +24,7 @@ export type QuotaWakeAction =
 export const QUOTA_WAKE_JITTER_MS = 60_000;
 const QUOTA_WAKE_MIN_JITTER_MS = 5_000;
 export const QUOTA_WAKE_IDLE_MS = 12_000;
+export const QUOTA_HOLD_FALLBACK_MS = 30 * 60_000;
 export const QUOTA_WAKE_RETRY_MS = 5 * 60_000;
 export const QUOTA_WAKE_MAX_ATTEMPTS = 3;
 
@@ -43,8 +44,30 @@ export function clearInboxWakeDedup(seen: Set<string>, ids: readonly string[]): 
 
 export function markQuotaNoticeSeen(tails: Map<string, string>, agentId: string, data: string): boolean {
   const tail = ((tails.get(agentId) ?? '') + data).slice(-4_000);
+  if (looksLikeQuotaNotice(tail)) {
+    tails.delete(agentId); // the old notice must not match a later, unrelated chunk
+    return true;
+  }
   tails.set(agentId, tail);
-  return looksLikeQuotaNotice(tail);
+  return false;
+}
+
+/** A missing/stale usage snapshot still gets a bounded hold. */
+export function quotaHoldReleaseAt(resetAt: number | null, now = Date.now()): number {
+  return resetAt !== null && Number.isFinite(resetAt) && resetAt > now
+    ? resetAt
+    : now + QUOTA_HOLD_FALLBACK_MS;
+}
+
+/** A restart must release quota-owned pauses whose reset already passed. */
+export function expiredQuotaHoldIds(states: readonly Pick<PersistedQuotaWake, 'agentId' | 'resetAt'>[], now = Date.now()): string[] {
+  return states.filter((state) => Number.isFinite(state.resetAt) && state.resetAt <= now).map((state) => state.agentId);
+}
+
+/** These events prove the session can start another turn or use tools again. */
+export function isQuotaRecoveryProof(event: string): boolean {
+  return event === 'UserPromptSubmit' || event === 'PreToolUse'
+    || event === 'PostToolUse' || event === 'SessionStart';
 }
 
 /** Main-process, bounded wake-on-reset state machine. */

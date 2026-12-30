@@ -72,7 +72,7 @@ import { buildWorkerLaunch } from './workerLaunch';
 import { applyResumeToArgs, resolveSpawnCommandAndFlags, tokenizeCommand } from '../shared/commandLine';
 import { ControlRegistry } from './control';
 import { WorkerWakeWatchdog, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
-import { QuotaWakeScheduler, QUOTA_WAKE_IDLE_MS, markQuotaNoticeSeen, resetAtForEngine, usageEngineForProvider, type PersistedQuotaWake } from './quotaWake';
+import { QuotaWakeScheduler, QUOTA_WAKE_IDLE_MS, markQuotaNoticeSeen, quotaHoldReleaseAt, expiredQuotaHoldIds, isQuotaRecoveryProof, resetAtForEngine, usageEngineForProvider, type PersistedQuotaWake } from './quotaWake';
 import { inboxNudgeText, isInboxNudge } from '../shared/hiveNudge';
 import { resolveOrchestratorName, setThemeOrchestratorName, getThemeOrchestratorName } from '../shared/orchestratorIdentity';
 import { buildRemoteControlSessionName, terminalReadyToReceive } from '../shared/providerAutomation';
@@ -396,45 +396,81 @@ function muteQuotaNotification(registry: ControlRegistry, id: string, msg: HiveM
       || msg.act === 'inform' || /\bstand[ -]?up\b/i.test(msg.subject + ' ' + msg.body));
 }
 
+const quotaKnownResetAt = new WeakMap<ControlRegistry, Map<string, number>>();
+const quotaPauseOwned = new WeakMap<ControlRegistry, Set<string>>();
+
+function clearQuotaHold(activeControl: ControlRegistry, agentId: string, wcId: number, isPrimary: boolean): void {
+  if (!activeControl.quotaExhausted.delete(agentId)) return;
+  quotaOutputTail.delete(wcId + ':' + agentId);
+  const timers = quotaResetTimers.get(activeControl);
+  const timer = timers?.get(agentId);
+  if (timer) clearTimeout(timer);
+  timers?.delete(agentId);
+  quotaKnownResetAt.get(activeControl)?.delete(agentId);
+  const ownedPause = quotaPauseOwned.get(activeControl)?.delete(agentId) ?? false;
+  if (isPrimary) quotaWake.clear(agentId);
+  if (ownedPause) activeControl.pauseAutoDelivery(agentId, false);
+  if (isPrimary && ownedPause) {
+    const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
+    paused.delete(agentId);
+    writeConfig({ autoDeliveryPausedAgents: [...paused].sort(), quotaWakeStates: quotaWake.snapshot() });
+  } else if (isPrimary) {
+    writeConfig({ quotaWakeStates: quotaWake.snapshot() });
+  }
+}
+
+function scheduleQuotaHoldRelease(activeControl: ControlRegistry, agentId: string, wcId: number, isPrimary: boolean, releaseAt: number): void {
+  let timers = quotaResetTimers.get(activeControl);
+  if (!timers) quotaResetTimers.set(activeControl, timers = new Map());
+  const prior = timers.get(agentId);
+  if (prior) clearTimeout(prior);
+  timers.set(agentId, setTimeout(() => {
+    clearQuotaHold(activeControl, agentId, wcId, isPrimary);
+  }, Math.max(1, Math.min(2_147_483_647, releaseAt - Date.now()))));
+}
+
 ptyManager.setOutputHandler((ptyId, data, owner) => {
   const rt = owner ? floorForWebContents(owner) : floorForPtyId(ptyId);
   const activeHive = rt?.hive ?? hive;
   const activeControl = rt?.control ?? control;
   const agentId = (rt?.ptyToAgent ?? ptyToAgent).get(ptyId);
   if (!agentId) return;
-  if (!markQuotaNoticeSeen(quotaOutputTail, (rt?.wcId ?? 0) + ':' + agentId, data) || activeControl.quotaExhausted.has(agentId)) return;
+  const wcId = rt?.wcId ?? 0;
+  if (!markQuotaNoticeSeen(quotaOutputTail, wcId + ':' + agentId, data) || activeControl.quotaExhausted.has(agentId)) return;
   const meta = activeHive.registry().agents[agentId];
   if (!meta) return;
   activeControl.quotaExhausted.add(agentId);
-  // An operator pause has no quota reset contract; never claim ownership of it.
-  if (activeControl.isAutoDeliveryPaused(agentId)) return;
-  let availability: unknown;
+
+  let resetAt: number | null = null;
   try {
     const root = activeHive.root();
-    if (!root) return;
-    availability = JSON.parse(readFileSync(join(root, 'usage-availability.json'), 'utf8'));
-  } catch { return; }
-  const fetchedAt = availability && typeof availability === 'object'
-    ? Date.parse(String((availability as Record<string, unknown>).fetchedAt ?? '')) : NaN;
-  if (!Number.isFinite(fetchedAt) || Date.now() - fetchedAt > 12 * 60 * 60_000) {
-    console.warn(`[quota-wake] ${agentId}: usage snapshot is stale; leaving delivery unchanged`);
+    const availability = root ? JSON.parse(readFileSync(join(root, 'usage-availability.json'), 'utf8')) : null;
+    const fetchedAt = availability && typeof availability === 'object'
+      ? Date.parse(String((availability as Record<string, unknown>).fetchedAt ?? '')) : NaN;
+    if (Number.isFinite(fetchedAt) && Date.now() - fetchedAt <= 12 * 60 * 60_000) {
+      const provider = inferAgentProvider(meta.command ?? '', meta.provider);
+      resetAt = resetAtForEngine(availability, usageEngineForProvider(provider));
+    }
+  } catch { /* missing snapshot: bounded fallback below */ }
+  if (resetAt) {
+    let known = quotaKnownResetAt.get(activeControl);
+    if (!known) quotaKnownResetAt.set(activeControl, known = new Map());
+    known.set(agentId, resetAt);
+  }
+
+  const isPrimary = !rt || rt.isPrimary;
+  if (!resetAt || !isPrimary || activeControl.isAutoDeliveryPaused(agentId)) {
+    scheduleQuotaHoldRelease(activeControl, agentId, wcId, isPrimary, quotaHoldReleaseAt(resetAt));
+    console.log(`[quota-wake] ${agentId}: hold clears at ${new Date(quotaHoldReleaseAt(resetAt)).toISOString()}`);
     return;
   }
+
   const provider = inferAgentProvider(meta.command ?? '', meta.provider);
-  const resetAt = resetAtForEngine(availability, usageEngineForProvider(provider));
-  if (!resetAt) return;
-  if (rt && !rt.isPrimary) {
-    let timers = quotaResetTimers.get(activeControl);
-    if (!timers) quotaResetTimers.set(activeControl, timers = new Map());
-    timers.set(agentId, setTimeout(() => {
-      timers.delete(agentId);
-      quotaOutputTail.delete(rt.wcId + ':' + agentId);
-      activeControl.quotaExhausted.delete(agentId);
-    }, Math.min(2_147_483_647, resetAt - Date.now())));
-    return;
-  }
-  const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
-  control.pauseAutoDelivery(agentId, true);
+  const ids = activeHive.inbox(agentId).map((m) => m.id).filter(Boolean);
+  activeControl.pauseAutoDelivery(agentId, true);
+  let owned = quotaPauseOwned.get(activeControl);
+  if (!owned) quotaPauseOwned.set(activeControl, owned = new Set());
+  owned.add(agentId);
   const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
   paused.add(agentId);
   quotaWake.schedule(agentId, provider, resetAt, ids);
@@ -453,6 +489,7 @@ const hookServer = new HookServer(
   (agentId, event, message) => {
     acknowledgeCodexMail(primaryWebContents()?.id ?? 0, agentId, event);
     workerWake.noteHook(agentId, event, message);
+    if (agentId && isQuotaRecoveryProof(event)) clearQuotaHold(control, agentId, primaryWebContents()?.id ?? 0, true);
   }
 );
 // HEAVY-JOB-SERIALIZE: the machine's heavy-job slots (Settings "Heavy jobs at once", read live).
@@ -633,6 +670,7 @@ function createSecondaryFloorRuntime(
     (id, event, message) => {
       acknowledgeCodexMail(wc.id, id, event);
       secondaryWatchdog(wc).noteHook(id, event, message);
+      if (id && isQuotaRecoveryProof(event)) clearQuotaHold(floorControl, id, wc.id, false);
     }
   );
   floorHookServer.setHeavyLock(heavyLock);
@@ -5715,11 +5753,17 @@ ipcMain.handle('control:autoDelivery', (evt, agentId: unknown, paused: unknown) 
   const on = paused === true;
   const activeControl = floorForMutation(evt.sender).control;
   activeControl.pauseAutoDelivery(agentId, on);
-  if (!on) {
-    activeControl.quotaExhausted.delete(agentId);
+  if (on && activeControl.quotaExhausted.has(agentId)) {
+    // An explicit operator pause takes ownership; quota recovery must not lift it.
+    quotaPauseOwned.get(activeControl)?.delete(agentId);
     const floor = floorForMutation(evt.sender);
-    quotaOutputTail.delete((floor?.wcId ?? 0) + ':' + agentId);
     if (!floor || floor.isPrimary) quotaWake.clear(agentId);
+    const resetAt = quotaKnownResetAt.get(activeControl)?.get(agentId) ?? null;
+    scheduleQuotaHoldRelease(activeControl, agentId, floor?.wcId ?? 0, !floor || floor.isPrimary, quotaHoldReleaseAt(resetAt));
+  }
+  if (!on) {
+    const floor = floorForMutation(evt.sender);
+    clearQuotaHold(activeControl, agentId, floor?.wcId ?? 0, !floor || floor.isPrimary);
   }
   const current = new Set(readConfig().autoDeliveryPausedAgents ?? []);
   if (on) current.add(agentId); else current.delete(agentId);
@@ -5794,7 +5838,11 @@ ipcMain.handle('control:snapshot', (evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
   const activeControl = floorForWebContents(evt.sender)?.control ?? control;
   const snapshot = activeControl.snapshot(agentId);
-  return { ...snapshot, autoDeliveryPaused: snapshot.autoDeliveryPaused || activeControl.quotaExhausted.has(agentId) };
+  const quotaLimited = activeControl.quotaExhausted.has(agentId);
+  const quotaResetAt = quotaKnownResetAt.get(activeControl)?.get(agentId)
+    ?? ((!floorForWebContents(evt.sender) || floorForWebContents(evt.sender)?.isPrimary) ? quotaWake.get(agentId)?.resetAt : undefined);
+  return { ...snapshot, autoDeliveryPaused: snapshot.autoDeliveryPaused || quotaLimited,
+    quotaLimited, quotaResetAt: quotaLimited ? quotaResetAt ?? null : null };
 });
 
 // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
@@ -6964,9 +7012,24 @@ function bootstrapHiveServices(): void {
   }
   hiveInstanceLock = acquired.lock;
   hive.ensureHive();
-  quotaWake.restore((readConfig().quotaWakeStates ?? []) as PersistedQuotaWake[]);
+  const persistedQuotaWakes = (readConfig().quotaWakeStates ?? []) as PersistedQuotaWake[];
+  quotaWake.restore(persistedQuotaWakes);
+  const expiredQuotaIds = expiredQuotaHoldIds(persistedQuotaWakes);
+  if (expiredQuotaIds.length) {
+    const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
+    for (const id of expiredQuotaIds) {
+      paused.delete(id);
+      control.pauseAutoDelivery(id, false);
+    }
+    writeConfig({ autoDeliveryPausedAgents: [...paused].sort(), quotaWakeStates: quotaWake.snapshot() });
+  }
   for (const id of quotaWake.agentIds()) {
-    if ((quotaWake.get(id)?.resetAt ?? 0) > Date.now()) control.quotaExhausted.add(id);
+    if ((quotaWake.get(id)?.resetAt ?? 0) > Date.now()) {
+      control.quotaExhausted.add(id);
+      let owned = quotaPauseOwned.get(control);
+      if (!owned) quotaPauseOwned.set(control, owned = new Set());
+      owned.add(id);
+    }
   }
   hive.refreshGeneratedDocs();
   // Tell the hive what it is running inside, BEFORE anything spawns: the prompt
@@ -7088,8 +7151,7 @@ function runQuotaWakeBeat(): void {
     if (!ptyId) continue;
     // Lift only the quota pause, then wake the PTY once. The event clears the
     // renderer's duplicate nudge and re-arms its per-id dedup for later mail.
-    control.pauseAutoDelivery(action.agentId, false);
-    control.quotaExhausted.delete(action.agentId);
+    clearQuotaHold(control, action.agentId, primaryWebContents()?.id ?? 0, true);
     const paused = new Set(readConfig().autoDeliveryPausedAgents ?? []);
     paused.delete(action.agentId);
     writeConfig({ autoDeliveryPausedAgents: [...paused].sort() });
