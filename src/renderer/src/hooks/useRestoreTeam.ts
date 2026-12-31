@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { useStore, type Agent } from '@/store/store';
 import { buildSpawnCommand, inferAgentProvider, tokenizeCommand, type HarnessConfig } from '@/store/config';
-import { roleForHiveSpawn } from '@shared/agentRole';
+import { restartHiveIdentity } from '@shared/actingBossRestore';
 
 /** "Restore team" — respawn every worker from the previous session.
  *
@@ -111,6 +111,7 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
             failures.push(`${a.name}: no saved command`);
             return null;
           }
+          const identity = restartHiveIdentity(a, reg?.orchestratorId ?? (a.isOrchestrator ? a.id : null));
           const [exe, ...args] = tokenizeCommand(command);
           const ptyId = a.ptyId ?? `pty-${a.id}`;
           // An isolated agent's worktree SURVIVES an app restart on disk (it's only
@@ -150,12 +151,13 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
             // agent id is preserved across restart, so its registry entry,
             // memory.md and inbox reattach by id. No-op without a recorded session.
             resume: true,
-            hive: { id: a.id, name: a.name, provider, command: command.trim(), cwd, role: roleForHiveSpawn(a) }
+            hive: { id: a.id, name: a.name, provider, command: command.trim(), cwd, isOrchestrator: identity.isOrchestrator, role: identity.role }
           });
           if (res.ok) {
             restored++;
             return {
                 ...a,
+                isOrchestrator: identity.isOrchestrator,
                 command: command.trim(),
                 provider,
                 ptyId,

@@ -19,6 +19,7 @@ import { DEFAULT_CONTEXT_TRIGGER, type ContextRule } from '../../../shared/trigg
 import type { AgentProvider } from '../../../shared/agentProvider';
 import { bridgeOf, providerPreset } from '../../../shared/agentProvider';
 import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
+import { restartHiveIdentity } from '../../../shared/actingBossRestore';
 import { inboxNudgeText, isInboxNudge } from '../../../shared/hiveNudge';
 import { resolveOrchestratorName, setThemeOrchestratorName } from '../../../shared/orchestratorIdentity';
 import { acquireTerminal, resetTerminal, isTerminalAutomationSafe, recoverStrandedInboxWake } from '@/components/terminalPool';
@@ -392,6 +393,8 @@ export function useHive(config: HarnessConfig | null, sleepState?: 'settling' | 
         && reg.orchestratorId !== ORCHESTRATOR_ID
         && !reg.agents?.[reg.orchestratorId]?.archived
       );
+      const bootIdentity = restartHiveIdentity({ id: ORCHESTRATOR_ID },
+        hasActingOrchestrator ? (reg?.orchestratorId ?? ORCHESTRATOR_ID) : ORCHESTRATOR_ID);
       if (reg?.previousOrchestratorId) {
         useStore.getState().setPreviousOrchestratorId(reg.previousOrchestratorId);
       }
@@ -446,8 +449,8 @@ export function useHive(config: HarnessConfig | null, sleepState?: 'settling' | 
           provider: orchestratorProvider,
           command: command.trim(),
           cwd: config.harnessHome!,
-          isOrchestrator: !hasActingOrchestrator,
-          role: hasActingOrchestrator ? 'standby-orchestrator' : 'orchestrator'
+          isOrchestrator: bootIdentity.isOrchestrator,
+          role: bootIdentity.role
         }
       });
       if (cancelled) { orchestratorSpawning.current = false; return; }
@@ -471,7 +474,7 @@ export function useHive(config: HarnessConfig | null, sleepState?: 'settling' | 
         command: command.trim(),
         provider: orchestratorProvider,
         model: orchestratorModel,
-        isOrchestrator: !hasActingOrchestrator,
+        isOrchestrator: bootIdentity.isOrchestrator,
         onHold: hasActingOrchestrator ? (reg?.agents?.[ORCHESTRATOR_ID]?.onHold ?? true) : false,
         recentTextTs: Date.now()
       };
