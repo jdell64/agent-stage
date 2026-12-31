@@ -14,6 +14,7 @@ import {
 import { DEFAULT_ORG_TRIGGER, type OrgTriggerConfig, type WebhookTrigger } from '@shared/triggers';
 import { isCompactionCommand } from '@shared/providerAutomation';
 import { preferredAgentRole } from '@shared/agentRole';
+import { restorableAfterPtyLoss } from '@shared/actingBossRestore';
 import { isInboxNudge } from '@shared/hiveNudge';
 import { refocusAfterRemoval, focusOnLoad, restoreFocus } from './focusMode';
 import { chooseRosterSource } from './rosterSource';
@@ -1055,11 +1056,10 @@ export const useStore = create<State>((set, get) => ({
       // Keep agents with no PTY (synthetic) or whose PTY is still alive.
       const agents = s.agents.filter((a) => !a.ptyId || live.has(a.ptyId));
       if (agents.length === s.agents.length) return s;
-      // Workers whose terminal died with the previous session become restorable
-      // (full spawn recipe retained) instead of silently vanishing. Orchestrator and the
-      // prep assistant are excluded — they auto-respawn at boot.
+      // The fixed orchestrator and prep assistant have dedicated boot spawns.
+      // An acting orchestrator has a worker id, so retain its full spawn recipe.
       const dead = s.agents.filter(
-        (a) => a.ptyId && !live.has(a.ptyId) && !a.isOrchestrator && !a.isAssistant
+        (a) => a.ptyId && !live.has(a.ptyId) && restorableAfterPtyLoss(a)
       );
       const restorableAgents = [
         ...s.restorableAgents.filter((r) => !dead.some((d) => d.id === r.id)),
