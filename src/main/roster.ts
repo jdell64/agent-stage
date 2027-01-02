@@ -29,7 +29,7 @@
  *   3. Never let an empty renderer erase a full roster. See `write`.
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 
 /** What the renderer mirrors to disk. The inner agent shape is deliberately
  *  opaque here — the renderer's store owns it, and repeating it would mean
@@ -47,8 +47,15 @@ export interface RosterSnapshot {
 export interface RosterWriteResult {
   ok: boolean;
   /** Set when the write was deliberately declined; the file is unchanged. */
-  skipped?: 'empty-first-write';
+  skipped?: 'empty-first-write' | 'foreign-floor-agent';
   error?: string;
+}
+
+export function rosterForFloorSender<T>(
+  floors: ReadonlyMap<number, { roster: T }>,
+  senderId: number
+): T | null {
+  return floors.get(senderId)?.roster ?? null;
 }
 
 export function rosterPath(home: string): string {
@@ -67,6 +74,21 @@ function isSnapshot(v: unknown): v is RosterSnapshot {
 
 function entryCount(s: RosterSnapshot): number {
   return s.agents.length + s.archived.length + s.restorable.length;
+}
+
+function isPathWithin(root: string, candidate: string): boolean {
+  const pathApi = /^[a-z]:[\\/]|^\\\\/i.test(root) ? win32 : posix;
+  const relative = pathApi.relative(pathApi.resolve(root), pathApi.resolve(candidate));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(relative));
+}
+
+function hasAgentFromOtherFloor(snap: RosterSnapshot, home: string, otherHomes: readonly string[]): boolean {
+  return snap.agents.some((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    const cwd = (entry as { cwd?: unknown }).cwd;
+    return typeof cwd === 'string' && otherHomes.some((otherHome) =>
+      !(isPathWithin(home, otherHome) && isPathWithin(otherHome, home)) && isPathWithin(otherHome, cwd));
+  });
 }
 
 /**
@@ -89,7 +111,10 @@ export class RosterStore {
    *  the first — a backup folder that quietly loses backups is worse than none. */
   private backupSeq = 0;
 
-  constructor(private readonly getHome: () => string | null) {}
+  constructor(
+    private readonly getHome: () => string | null,
+    private readonly getOtherHomes: () => readonly string[] = () => []
+  ) {}
 
   private home(): string | null {
     try { return this.getHome(); } catch { return null; }
@@ -130,6 +155,14 @@ export class RosterStore {
     const home = this.home();
     if (!home) return { ok: false, error: 'no harnessHome' };
     if (!isSnapshot(snap)) return { ok: false, error: 'invalid snapshot' };
+    try {
+      if (hasAgentFromOtherFloor(snap, home, this.getOtherHomes())) {
+        console.warn('[roster] refused to write agents owned by another floor');
+        return { ok: false, skipped: 'foreign-floor-agent' };
+      }
+    } catch (e) {
+      return { ok: false, error: `could not verify floor ownership: ${e instanceof Error ? e.message : String(e)}` };
+    }
     const p = rosterPath(home);
     try {
       mkdirSync(home, { recursive: true });

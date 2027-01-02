@@ -66,7 +66,7 @@ import { CostLedgerTotals } from './costLifetime';
 import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
-import { RosterStore } from './roster';
+import { RosterStore, rosterForFloorSender } from './roster';
 import { requireMappedFloor } from './floorRouting';
 import { buildWorkerLaunch } from './workerLaunch';
 import { applyResumeToArgs, resolveSpawnCommandAndFlags, tokenizeCommand } from '../shared/commandLine';
@@ -358,7 +358,10 @@ let breakerBeatTimer: ReturnType<typeof setInterval> | null = null;
 telemetry.onApiError((agentId) => breaker.recordError(agentId));
 // Shared roster on disk — created early so HookServer can re-read standing goals
 // on every UserPromptSubmit (Edit Agent saves land here via persistAgents).
-const roster = new RosterStore(() => readConfig().harnessHome);
+const roster = new RosterStore(
+  () => readConfig().harnessHome,
+  () => [...floorsByWcId.values()].map((rt) => floorHome(rt)).filter((home): home is string => !!home)
+);
 function standingGoalFromRoster(agentId: string): string | null {
   const snap = roster.read();
   if (!snap || !Array.isArray(snap.agents)) return null;
@@ -636,7 +639,10 @@ function createSecondaryFloorRuntime(
   floorHive.keepAppendFilesOpen(true);
   floorHive.setAsyncCommits(true);
 
-  const floorRoster = new RosterStore(getHome);
+  const floorRoster = new RosterStore(
+    getHome,
+    () => [...floorsByWcId.values()].map((rt) => floorHome(rt)).filter((home): home is string => !!home)
+  );
   const floorControl = new ControlRegistry();
   const floorBreaker = new CircuitBreaker(() => {
     const c = readConfig();
@@ -4806,8 +4812,7 @@ ipcMain.handle('git:checkout', async (_evt, cwd: unknown, ref: unknown, detach: 
 // instead of flashing an empty floor and then filling in.
 // (`roster` itself is constructed earlier so HookServer can read standing goals.)
 ipcMain.on('roster:readSync', (evt) => {
-  const fl = floorForWebContents(evt.sender);
-  evt.returnValue = (fl?.roster ?? roster).read();
+  evt.returnValue = rosterForFloorSender(floorsByWcId, evt.sender.id)?.read() ?? null;
 });
 ipcMain.on('config:homeSync', (evt) => {
   const fl = floorForWebContents(evt.sender);
@@ -4821,8 +4826,7 @@ ipcMain.on('floors:resumedSync', (evt) => {
   evt.returnValue = floorsResumedAtStartup;
 });
 ipcMain.handle('roster:read', (evt) => {
-  const fl = floorForWebContents(evt.sender);
-  return (fl?.roster ?? roster).read();
+  return rosterForFloorSender(floorsByWcId, evt.sender.id)?.read() ?? null;
 });
 ipcMain.handle('roster:write', (evt, snap: unknown) => {
   const fl = floorForMutation(evt.sender);
